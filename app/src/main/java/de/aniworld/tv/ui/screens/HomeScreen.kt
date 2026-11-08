@@ -126,6 +126,7 @@ enum class MainNavTab(val label: String) {
     MOVIES("Filme"),
     SERIES("Serien"),
     LIVETV("Live TV"),
+    YOUTUBE("YouTube"),
     SEARCH("Suche"),
     GENRES("Genres"),
     WATCHLIST("Watchlist"),
@@ -142,6 +143,7 @@ private val NavBarTabs = listOf(
     MainNavTab.SERIES,
     MainNavTab.HOME,
     MainNavTab.LIVETV,
+    MainNavTab.YOUTUBE,
     MainNavTab.WATCHLIST
 )
 
@@ -178,6 +180,11 @@ class HomeUiState {
     var startLoaded by mutableStateOf(false)
 
     fun selectTab(newTab: MainNavTab) {
+        // Im YouTube-Reiter sucht die Lupe auf YouTube (eigene Suche, getrennt von Filmen/Serien/Anime)
+        if (newTab == MainNavTab.SEARCH && activeTab == MainNavTab.YOUTUBE) {
+            de.aniworld.tv.ui.youtube.openYouTubeSearch()
+            return
+        }
         if (newTab != activeTab) {
             if (newTab == MainNavTab.SEARCH) {
                 if (activeTab == MainNavTab.MOVIES) {
@@ -317,6 +324,9 @@ fun HomeScreen(
                 MainNavTab.LIVETV -> LiveTvScreen(
                     onPlayChannel = onPlayLiveChannel
                 )
+
+                // YouTube wie in GX Tube (nur in der TV-App)
+                MainNavTab.YOUTUBE -> de.aniworld.tv.ui.youtube.YouTubeTab()
 
                 MainNavTab.SEARCH -> SearchTabContent(
                     uiState = uiState,

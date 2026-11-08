@@ -46,5 +46,12 @@
             android:exported="false"
             android:screenOrientation="sensorLandscape" />
 
+        <!-- YouTube-Reiter: eigener Player (Streams über NewPipe Extractor, wie GX Tube) -->
+        <activity
+            android:name=".ui.youtube.YouTubePlayerActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape" />
+
     </application>
 </manifest>

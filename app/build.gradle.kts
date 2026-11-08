@@ -77,7 +77,8 @@ android {
 dependencies {
     implementation(project(":core"))
 
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+    // NewPipe Extractor (YouTube-Reiter) braucht java.nio/java.time auch auf alten Fire-TV-Geräten
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)
@@ -109,6 +110,11 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
     implementation("androidx.media3:media3-ui:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
+    implementation("androidx.media3:media3-database:$media3")
+
+    // YouTube-Reiter: Videos direkt über NewPipe Extractor (wie GX Tube), ohne Werbedaten.
+    // Gleicher Commit wie GX Tube / NewPipe (dev); JitPack baut ihn aus diesem Stand.
+    implementation("com.github.teamnewpipe:NewPipeExtractor:13a655fe53e0c3065f88725fc1fb594c3ede0169")
 
     // Networking & Parsing
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
