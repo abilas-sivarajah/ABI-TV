@@ -232,7 +232,8 @@ fun DetailScreen(
                                 InfoPill(currentDetail.ageRating)
                             }
                             if (currentDetail.rating.isNotBlank()) {
-                                InfoPill("★ ${currentDetail.rating}")
+                                // AniWorld v2 liefert Likes in Prozent ("95 % (28.887)"), andere Quellen Sterne ("4.5 / 5")
+                                InfoPill(if ('%' in currentDetail.rating) "👍 ${currentDetail.rating}" else "★ ${currentDetail.rating}")
                             }
                         }
 

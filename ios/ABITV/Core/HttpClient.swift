@@ -141,10 +141,13 @@ public final class HttpClient: @unchecked Sendable {
         return components.url
     }
 
+    /// Lädt eine Seite und liefert (End-URL nach Weiterleitungen, Inhalt).
+    /// Mit `requireSuccess` wirft ein Statuscode ab 400 `HttpStatusError`, statt die Fehlerseite zu liefern.
     public static func getHtml(
         _ urlOrPath: String,
         referer: String = "\(baseUrl)/",
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        requireSuccess: Bool = false
     ) async throws -> (finalUrl: String, body: String) {
         let fullUrl: String
         if urlOrPath.lowercased().hasPrefix("http") {
@@ -167,6 +170,9 @@ public final class HttpClient: @unchecked Sendable {
         }
 
         let (data, response) = try await perform(req)
+        if requireSuccess, let status = (response as? HTTPURLResponse)?.statusCode, status >= 400 {
+            throw HttpStatusError(statusCode: status, url: fullUrl)
+        }
         let finalUrl = response.url?.absoluteString ?? fullUrl
         let body = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .isoLatin1)
@@ -252,4 +258,12 @@ public final class HttpClient: @unchecked Sendable {
     private static func urlEncodeFormComponent(_ value: String) -> String {
         percentEncodeStrict(value).replacingOccurrences(of: "%20", with: "+")
     }
+}
+
+/// Server hat mit einem Fehlerstatus (ab 400) geantwortet.
+public struct HttpStatusError: LocalizedError, Sendable {
+    public let statusCode: Int
+    public let url: String
+
+    public var errorDescription: String? { "HTTP \(statusCode) für \(url)" }
 }

@@ -973,7 +973,8 @@ private fun MobileCatalogTab(
                     catalog.page = nextPage
                     catalog.canLoadMore = fresh.isNotEmpty()
                 }.onFailure {
-                    loadMoreFailed = true
+                    // Hinter der letzten Seite antwortet AniWorld mit 404: dann ist Schluss, kein Fehler
+                    if (it.message?.contains("HTTP 404") == true) catalog.canLoadMore = false else loadMoreFailed = true
                 }
             }
             isLoadingMore = false

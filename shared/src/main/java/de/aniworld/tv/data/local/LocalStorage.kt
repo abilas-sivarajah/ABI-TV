@@ -2,6 +2,7 @@ package de.aniworld.tv.data.local
 
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import de.aniworld.tv.data.model.AniWorldPaths
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
@@ -60,6 +61,7 @@ object LocalStorage {
         _watchlistFlow.value = readWatchlist()
         _progressFlow.value = readProgressList()
         _watchedEpisodesFlow.value = readWatchedEpisodes()
+        migrateLegacyEpisodePaths()
         _letterboxdUsersFlow.value = runCatching {
             gson.fromJson<List<String>>(prefs.getString(KEY_LETTERBOXD_USERS, "[]") ?: "[]", object : TypeToken<List<String>>() {}.type)
         }.getOrNull().orEmpty()
@@ -185,7 +187,8 @@ object LocalStorage {
 
     // ------------------- Weiterschauen & Episoden-Fortschritt -------------------
 
-    fun saveWatchProgress(entry: WatchProgressEntry) {
+    fun saveWatchProgress(rawEntry: WatchProgressEntry) {
+        val entry = rawEntry.withNormalizedPath()
         val current = _progressFlow.value.toMutableList()
         current.removeAll { it.animeSlug == entry.animeSlug }
         current.add(0, entry)
@@ -205,7 +208,8 @@ object LocalStorage {
     }
 
     fun getSavedPositionForEpisode(episodePath: String): Long {
-        val entry = _progressFlow.value.firstOrNull { it.episodePath == episodePath } ?: return 0L
+        val key = AniWorldPaths.normalize(episodePath)
+        val entry = _progressFlow.value.firstOrNull { it.episodePath == key } ?: return 0L
         // Wenn bereits zu > 93 % beendet, wieder von vorne starten
         if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.93f) {
             return 0L
@@ -230,17 +234,47 @@ object LocalStorage {
 
     fun markEpisodeWatched(episodePath: String) {
         val updated = _watchedEpisodesFlow.value.toMutableSet()
-        if (updated.add(episodePath)) {
+        if (updated.add(AniWorldPaths.normalize(episodePath))) {
             prefs.putStringSet(KEY_WATCHED_EPS, updated)
             _watchedEpisodesFlow.value = updated
         }
     }
 
     fun isEpisodeWatched(episodePath: String): Boolean =
-        episodePath in _watchedEpisodesFlow.value
+        AniWorldPaths.normalize(episodePath) in _watchedEpisodesFlow.value
 
     private fun readWatchedEpisodes(): Set<String> =
         prefs.getStringSet(KEY_WATCHED_EPS, emptySet()).toSet()
+
+    // ------------------- Umstellung auf AniWorld v2 -------------------
+
+    /**
+     * AniWorld hat beim Redesign die Pfade geändert ("/anime/stream/…" -> "/anime/…"). Gesehene Folgen und
+     * Fortschritt sind über den Pfad verknüpft und werden deshalb einmalig umgeschrieben.
+     */
+    private fun migrateLegacyEpisodePaths() {
+        val watched = _watchedEpisodesFlow.value
+        val migratedWatched = watched.mapTo(LinkedHashSet()) { AniWorldPaths.normalize(it) }
+        if (migratedWatched != watched) {
+            prefs.putStringSet(KEY_WATCHED_EPS, migratedWatched)
+            _watchedEpisodesFlow.value = migratedWatched
+        }
+
+        val progress = _progressFlow.value
+        val migratedProgress = progress.map { it.withNormalizedPath() }
+        if (migratedProgress != progress) {
+            prefs.putString(KEY_PROGRESS, gson.toJson(migratedProgress))
+            _progressFlow.value = migratedProgress
+        }
+    }
+
+    private fun WatchProgressEntry.withNormalizedPath(): WatchProgressEntry {
+        // Gson kann bei alten Einträgen null in Nicht-null-Feldern hinterlassen
+        @Suppress("SENSELESS_COMPARISON")
+        if (episodePath == null) return this
+        val normalized = AniWorldPaths.normalize(episodePath)
+        return if (normalized == episodePath) this else copy(episodePath = normalized)
+    }
 
     // Gleiche Regeln wie die Karten selbst – eine eigene Kopie hatte Filmpalast-Slugs zu "filmpalast:" gekürzt
     private fun cleanSlug(raw: String): String = AnimeCard(slug = raw, title = "", coverUrl = "").cleanSlug

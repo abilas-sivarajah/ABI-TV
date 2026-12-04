@@ -227,3 +227,29 @@ enum class SearchScope(
     MOVIES("Filme", "🎬"),
     ALL("Alle", "✨")
 }
+
+/**
+ * Pfade der alten AniWorld-Seite (v1: "/anime/stream/<slug>/…") auf das neue Schema (v2: "/anime/<slug>/…")
+ * umschreiben. Gespeicherte Folgen (gesehen, Fortschritt) nutzen den Pfad als Schlüssel und passen sonst
+ * nicht mehr zu den Folgen, die der Scraper liefert. Pfade anderer Quellen bleiben unverändert.
+ */
+object AniWorldPaths {
+    private val hosts = listOf("https://aniworld.to", "http://aniworld.to", "https://www.aniworld.to", "http://www.aniworld.to")
+    private val legacyMovieEpisode = Regex("""^(/anime/[^/?#]+)/filme/film-(\d+)(?=[/?#]|$)/?""")
+    private val legacyMovieSeason = Regex("""^(/anime/[^/?#]+)/filme/?(?=[?#]|$)""")
+
+    fun normalize(path: String): String {
+        val trimmed = path.trim()
+        val host = hosts.firstOrNull { trimmed.startsWith("$it/anime/stream/") }.orEmpty()
+        val rest = trimmed.removePrefix(host)
+        if (!rest.startsWith("/anime/stream/")) return trimmed
+        // Filme lagen früher unter ".../filme/film-N", heute als "Staffel 0" unter ".../staffel-0/episode-N"
+        val v2 = "/anime/" + rest.removePrefix("/anime/stream/")
+        val mapped = when {
+            legacyMovieEpisode.containsMatchIn(v2) -> legacyMovieEpisode.replace(v2) { "${it.groupValues[1]}/staffel-0/episode-${it.groupValues[2]}" }
+            legacyMovieSeason.containsMatchIn(v2) -> legacyMovieSeason.replace(v2) { "${it.groupValues[1]}/staffel-0" }
+            else -> v2
+        }
+        return host + mapped
+    }
+}

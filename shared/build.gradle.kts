@@ -23,4 +23,13 @@ dependencies {
     api("org.jsoup:jsoup:1.16.1")
     api("com.google.code.gson:gson:2.11.0")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+
+    // Parser-Tests: ./gradlew :shared:test
+    testImplementation(kotlin("test"))
+    testImplementation(platform("org.junit:junit-bom:5.13.4"))
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }

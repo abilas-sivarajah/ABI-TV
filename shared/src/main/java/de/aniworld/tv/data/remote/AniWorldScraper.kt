@@ -1,5 +1,6 @@
 package de.aniworld.tv.data.remote
 
+import de.aniworld.tv.data.model.AniWorldPaths
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.CatalogSection
@@ -8,7 +9,9 @@ import de.aniworld.tv.data.model.HosterLink
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.SeasonLink
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -40,8 +43,24 @@ object AniWorldScraper {
         "sport" to "⚽ Sport"
     )
 
+    /** Startseite kurz merken: "Neu" liest dasselbe Regal und soll die Seite nicht ein zweites Mal laden. */
+    @Volatile
+    private var homeHtmlCache: Pair<Long, String>? = null
+    private const val HOME_CACHE_MS = 2 * 60_000L
+
+    private fun fetchHomeHtml(allowCached: Boolean): String {
+        if (allowCached) {
+            homeHtmlCache?.let { (at, html) ->
+                if (System.currentTimeMillis() - at < HOME_CACHE_MS) return html
+            }
+        }
+        val (_, html) = HttpClient.getHtml(HttpClient.BASE_URL, requireSuccess = true)
+        homeHtmlCache = System.currentTimeMillis() to html
+        return html
+    }
+
     suspend fun fetchHomeCatalog(): List<CatalogSection> = withContext(Dispatchers.IO) {
-        val (_, html) = HttpClient.getHtml(HttpClient.BASE_URL)
+        val html = fetchHomeHtml(allowCached = false)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
         val sections = parseHomeSections(doc)
 
@@ -124,10 +143,11 @@ object AniWorldScraper {
         // "/neu" liefert seit dem Redesign 404 – Neuheiten liegen im "Neu auf AniWorld"-Regal der Startseite
         if (lower == "neu" || lower == "new") {
             if (page > 1) return@withContext emptyList()
-            val (_, html) = HttpClient.getHtml(HttpClient.BASE_URL)
-            val doc = Jsoup.parse(html, HttpClient.BASE_URL)
+            val doc = Jsoup.parse(fetchHomeHtml(allowCached = true), HttpClient.BASE_URL)
+            // Ohne das Regal lieber nichts zeigen als beliebige Titel der Startseite als "neu"
             val newShelf = doc.selectFirst("ul.v2-shelf__track[aria-label=\"Neu auf AniWorld\"]")
-            return@withContext parseCoverListItems(newShelf ?: doc)
+                ?: return@withContext emptyList()
+            return@withContext parseCoverListItems(newShelf)
         }
 
         val basePath = when (lower) {
@@ -136,8 +156,10 @@ object AniWorldScraper {
             "komoedie" -> "/genre/komodie"
             else -> "/genre/$lower"
         }
-        val path = if (page > 1 && basePath.startsWith("/genre/")) "$basePath?page=$page" else basePath
-        val (_, html) = HttpClient.getHtml(path)
+        // Nur Genres sind seitenweise; "Beliebt" ist eine einzige Liste – Seite 2 wäre wieder Seite 1
+        if (page > 1 && !basePath.startsWith("/genre/")) return@withContext emptyList()
+        val path = if (page > 1) "$basePath?page=$page" else basePath
+        val (_, html) = HttpClient.getHtml(path, requireSuccess = true)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
         parseCoverListItems(doc)
     }
@@ -156,7 +178,16 @@ object AniWorldScraper {
             val cleanSlug = extractSlug(href)
             if (cleanSlug.isBlank() || cleanSlug in seen) continue
 
-            val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img")
+            // Bild im Link selbst; sonst nur im Elternelement suchen, wenn dort ausschließlich dieser Titel verlinkt ist
+            // (in einer Liste mehrerer Karten bekäme sonst jede Karte das erste Bild der Liste)
+            val img = a.selectFirst("img") ?: a.parent()?.takeIf { parent ->
+                parent.select("a[href]")
+                    .map { it.attr("href") }
+                    .filter { it.contains("/anime/") }
+                    .map { extractSlug(it) }
+                    .distinct()
+                    .size == 1
+            }?.selectFirst("img")
             val coverUrl = extractImageUrl(img)
             if (coverUrl.isBlank()) continue
 
@@ -190,18 +221,7 @@ object AniWorldScraper {
         .substringBefore("?")
         .trim()
 
-    private fun normalizeAniWorldPath(path: String): String {
-        val trimmed = path.trim()
-        return when {
-            trimmed.startsWith("https://aniworld.to/anime/stream/") ->
-                trimmed.replaceFirst("/anime/stream/", "/anime/")
-            trimmed.startsWith("http://aniworld.to/anime/stream/") ->
-                trimmed.replaceFirst("/anime/stream/", "/anime/")
-            trimmed.startsWith("/anime/stream/") ->
-                "/anime/${trimmed.removePrefix("/anime/stream/")}"
-            else -> trimmed
-        }
-    }
+    private fun normalizeAniWorldPath(path: String): String = AniWorldPaths.normalize(path)
 
     private fun extractImageUrl(img: Element?): String {
         if (img == null) return ""
@@ -252,10 +272,14 @@ object AniWorldScraper {
     private suspend fun loadAtoZ(): List<CatalogEntry> = atoZLock.withLock {
         atoZCatalog?.let { return@withLock it }
         val entries = withContext(Dispatchers.IO) {
-            runCatching {
-                val (_, html) = HttpClient.getHtml("/animes")
+            try {
+                val (_, html) = HttpClient.getHtml("/animes", requireSuccess = true)
                 parseAtoZ(Jsoup.parse(html, HttpClient.BASE_URL))
-            }.getOrDefault(emptyList())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptyList()
+            }
         }
         if (entries.isNotEmpty()) atoZCatalog = entries
         entries
@@ -329,26 +353,29 @@ object AniWorldScraper {
     }
 
     suspend fun searchAnimes(query: String): List<AnimeCard> = withContext(Dispatchers.IO) {
-        val results = searchCatalog(query).toMutableList()
+        val results = searchCatalog(query)
         // Für die ersten 14 Suchergebnisse die echten Cover parallel nachladen, falls noch nicht im Cache
-        coroutineScope {
-            results.take(14).mapIndexed { index, card ->
+        val head = coroutineScope {
+            results.take(14).map { card ->
                 async {
-                    if (card.coverUrl.isBlank()) {
-                        val cover = runCatching { fetchCoverOnly(card.cleanSlug) }.getOrDefault("")
-                        if (cover.isNotBlank()) {
-                            results[index] = card.copy(coverUrl = cover)
-                        }
+                    if (card.coverUrl.isNotBlank()) return@async card
+                    val cover = try {
+                        fetchCoverOnly(card.cleanSlug)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        ""
                     }
+                    if (cover.isNotBlank()) card.copy(coverUrl = cover) else card
                 }
-            }.forEach { it.await() }
+            }.awaitAll()
         }
-        results
+        head + results.drop(head.size)
     }
 
     private fun fetchCoverOnly(slug: String): String {
         coverCache[slug]?.let { if (it.isNotBlank()) return it }
-        val (_, html) = HttpClient.getHtml("/anime/$slug")
+        val (_, html) = HttpClient.getHtml("/anime/$slug", requireSuccess = true)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
         val img = doc.selectFirst(
             "img[data-src*=\"/media/images/channel/\"], img[src*=\"/media/images/channel/\"], .seriesCoverBox img"
@@ -368,11 +395,14 @@ object AniWorldScraper {
 
         detailCache[cacheKey]?.let { return@withContext it }
 
-        val (finalUrl, html) = HttpClient.getHtml(targetPath)
+        val (finalUrl, html) = HttpClient.getHtml(targetPath, requireSuccess = true)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
         val effectivePath = finalUrl.removePrefix(HttpClient.BASE_URL).ifBlank { targetPath }
         val detail = parseAnimeDetail(cleanSlug, effectivePath, doc)
-        detailCache[cacheKey] = detail
+        // Leere Ergebnisse (z. B. Schutzseite statt Anime) nicht bis zum App-Neustart festhalten
+        if (detail.episodes.isNotEmpty() || detail.seasons.isNotEmpty()) {
+            detailCache[cacheKey] = detail
+        }
         detail
     }
 
@@ -458,7 +488,7 @@ object AniWorldScraper {
             if (href.isBlank() || href.contains("/episode-")) continue
             val normalizedHref = normalizeAniWorldPath(href)
             if (!seenSeasons.add(normalizedHref)) continue
-            val seasonPart = normalizedHref.substringAfterLast("/")
+            val seasonPart = normalizedHref.substringBefore("?").trimEnd('/').substringAfterLast("/")
             val label = a.text().trim().ifBlank {
                 if (seasonPart == "staffel-0") "Filme" else seasonPart.removePrefix("staffel-")
             }
@@ -610,15 +640,15 @@ object AniWorldScraper {
      */
     suspend fun fetchEpisodeHosters(episodePath: String): List<HosterLink> = withContext(Dispatchers.IO) {
         val normalizedPath = normalizeAniWorldPath(episodePath)
-        val (_, html) = HttpClient.getHtml(normalizedPath)
+        val (_, html) = HttpClient.getHtml(normalizedPath, requireSuccess = true)
         parseEpisodeHosters(Jsoup.parse(html, HttpClient.BASE_URL))
     }
 
     internal fun parseEpisodeHosters(doc: Document): List<HosterLink> {
         val hosters = mutableListOf<HosterLink>()
 
-        // 1. Neues v2-Layout: button.link-box[data-play-url]
-        val v2Buttons = doc.select("button.link-box[data-play-url], [data-play-url][data-provider-name]")
+        // 1. Neues v2-Layout: button[data-play-url] oder beliebiges Element mit [data-play-url][data-provider-name]
+        val v2Buttons = doc.select("button[data-play-url], [data-play-url][data-provider-name]")
         val seenKeys = HashSet<String>()
         for (btn in v2Buttons) {
             val redirect = btn.attr("data-play-url").trim()

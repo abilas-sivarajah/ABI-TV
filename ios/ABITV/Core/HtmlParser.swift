@@ -137,6 +137,25 @@ public enum HtmlParser {
         }
     }
 
+    /// Findet alle Elemente, die dieses Attribut tragen (egal welcher Tag), samt Inhalt – wie `[attr]` bei Jsoup.
+    public static func elements(in html: String, withAttribute name: String) -> [HtmlElement] {
+        let attrName = NSRegularExpression.escapedPattern(for: name)
+        let pattern = "<([a-zA-Z][a-zA-Z0-9]*)\\b[^>]*?(?<![\\w-])\(attrName)(?![\\w-])[^>]*>"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+
+        let ns = html as NSString
+        return regex.matches(in: html, range: NSRange(location: 0, length: ns.length)).map { match -> HtmlElement in
+            let openTag = ns.substring(with: match.range)
+            let tagName = ns.substring(with: match.range(at: 1))
+            if openTag.hasSuffix("/>") || voidElements.contains(tagName.lowercased()) {
+                return HtmlElement(openTag: openTag, html: openTag)
+            }
+            let end = endOfElement(named: tagName, in: html, startingAt: NSMaxRange(match.range))
+            let range = NSRange(location: match.range.location, length: end - match.range.location)
+            return HtmlElement(openTag: openTag, html: ns.substring(with: range))
+        }
+    }
+
     /// Sucht das zum öffnenden Tag gehörende Ende, indem gleichnamige verschachtelte Tags mitgezählt werden.
     private static func endOfElement(named tagName: String, in html: String, startingAt start: Int) -> Int {
         let ns = html as NSString

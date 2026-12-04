@@ -497,3 +497,30 @@ public struct LiveTvCategory: Codable, Hashable, Identifiable, Sendable {
         self.icon = icon
     }
 }
+
+/// Pfade der alten AniWorld-Seite (v1: "/anime/stream/<slug>/…") auf das neue Schema (v2: "/anime/<slug>/…")
+/// umschreiben. Gespeicherte Folgen (gesehen, Fortschritt) nutzen den Pfad als Schlüssel und passen sonst
+/// nicht mehr zu den Folgen, die der Scraper liefert. Pfade anderer Quellen bleiben unverändert.
+public enum AniWorldPaths {
+    private static let hosts = ["https://aniworld.to", "http://aniworld.to", "https://www.aniworld.to", "http://www.aniworld.to"]
+
+    public static func normalize(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = hosts.first { trimmed.hasPrefix("\($0)/anime/stream/") } ?? ""
+        let rest = String(trimmed.dropFirst(host.count))
+        guard rest.hasPrefix("/anime/stream/") else { return trimmed }
+
+        // Filme lagen früher unter ".../filme/film-N", heute als "Staffel 0" unter ".../staffel-0/episode-N"
+        var v2: String = "/anime/" + String(rest.dropFirst("/anime/stream/".count))
+        let ns = v2 as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        if let re = try? NSRegularExpression(pattern: #"^(/anime/[^/?#]+)/filme/film-(\d+)(?=[/?#]|$)/?"#),
+           re.firstMatch(in: v2, range: full) != nil {
+            v2 = re.stringByReplacingMatches(in: v2, range: full, withTemplate: "$1/staffel-0/episode-$2")
+        } else if let re = try? NSRegularExpression(pattern: #"^(/anime/[^/?#]+)/filme/?(?=[?#]|$)"#),
+                  re.firstMatch(in: v2, range: full) != nil {
+            v2 = re.stringByReplacingMatches(in: v2, range: full, withTemplate: "$1/staffel-0")
+        }
+        return host + v2
+    }
+}

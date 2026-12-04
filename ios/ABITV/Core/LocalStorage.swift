@@ -135,6 +135,7 @@ public final class LocalStorage: ObservableObject {
         watchlist = readWatchlist()
         progressList = readProgressList()
         watchedEpisodes = readWatchedEpisodes()
+        migrateLegacyEpisodePaths()
         letterboxdUsers = (store.getString(Self.keyLetterboxdUsers, default: "[]")?.data(using: .utf8))
             .flatMap { try? decoder.decode([String].self, from: $0) } ?? []
     }
@@ -281,7 +282,7 @@ public final class LocalStorage: ObservableObject {
             seasonLabel: entry.seasonLabel,
             episodeNumber: entry.episodeNumber,
             episodeTitle: entry.episodeTitle,
-            episodePath: entry.episodePath,
+            episodePath: AniWorldPaths.normalize(entry.episodePath),
             preferredLangKey: entry.preferredLangKey,
             positionMs: entry.positionMs,
             durationMs: entry.durationMs,
@@ -308,7 +309,8 @@ public final class LocalStorage: ObservableObject {
     }
 
     public func getSavedPositionForEpisode(_ episodePath: String) -> Int64 {
-        guard let entry = progressList.first(where: { $0.episodePath == episodePath }) else {
+        let key = AniWorldPaths.normalize(episodePath)
+        guard let entry = progressList.first(where: { $0.episodePath == key }) else {
             return 0
         }
         // Wenn bereits zu > 93 % beendet, wieder von vorne starten
@@ -341,18 +343,55 @@ public final class LocalStorage: ObservableObject {
 
     public func markEpisodeWatched(_ episodePath: String) {
         var updated = watchedEpisodes
-        if updated.insert(episodePath).inserted {
+        if updated.insert(AniWorldPaths.normalize(episodePath)).inserted {
             store.putStringSet(Self.keyWatchedEps, value: updated)
             watchedEpisodes = updated
         }
     }
 
     public func isEpisodeWatched(_ episodePath: String) -> Bool {
-        watchedEpisodes.contains(episodePath)
+        watchedEpisodes.contains(AniWorldPaths.normalize(episodePath))
     }
 
     private func readWatchedEpisodes() -> Set<String> {
         store.getStringSet(Self.keyWatchedEps, default: [])
+    }
+
+    // ------------------- Umstellung auf AniWorld v2 -------------------
+
+    /// AniWorld hat beim Redesign die Pfade geändert ("/anime/stream/…" -> "/anime/…"). Gesehene Folgen und
+    /// Fortschritt sind über den Pfad verknüpft und werden deshalb einmalig umgeschrieben.
+    private func migrateLegacyEpisodePaths() {
+        let migratedWatched = Set(watchedEpisodes.map { AniWorldPaths.normalize($0) })
+        if migratedWatched != watchedEpisodes {
+            store.putStringSet(Self.keyWatchedEps, value: migratedWatched)
+            watchedEpisodes = migratedWatched
+        }
+
+        let migratedProgress = progressList.map { entry -> WatchProgressEntry in
+            let normalized = AniWorldPaths.normalize(entry.episodePath)
+            guard normalized != entry.episodePath else { return entry }
+            return WatchProgressEntry(
+                animeSlug: entry.animeSlug,
+                animeTitle: entry.animeTitle,
+                coverUrl: entry.coverUrl,
+                seasonLabel: entry.seasonLabel,
+                episodeNumber: entry.episodeNumber,
+                episodeTitle: entry.episodeTitle,
+                episodePath: normalized,
+                preferredLangKey: entry.preferredLangKey,
+                positionMs: entry.positionMs,
+                durationMs: entry.durationMs,
+                updatedAt: entry.updatedAt
+            )
+        }
+        if migratedProgress != progressList {
+            if let data = try? encoder.encode(migratedProgress),
+               let json = String(data: data, encoding: .utf8) {
+                store.putString(Self.keyProgress, value: json)
+            }
+            progressList = migratedProgress
+        }
     }
 
     private func cleanSlug(_ raw: String) -> String {

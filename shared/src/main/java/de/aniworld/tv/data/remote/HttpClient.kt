@@ -130,13 +130,20 @@ object HttpClient {
         }
         .build()
 
-    fun getHtml(url: String, referer: String = "$BASE_URL/"): Pair<String, String> {
+    /**
+     * Lädt eine Seite und liefert (End-URL nach Weiterleitungen, Inhalt).
+     * Mit [requireSuccess] wirft ein Statuscode ab 400 eine IOException ("HTTP 404 …"), statt die Fehlerseite zu liefern.
+     */
+    fun getHtml(url: String, referer: String = "$BASE_URL/", requireSuccess: Boolean = false): Pair<String, String> {
         val fullUrl = if (url.startsWith("http")) url else "$BASE_URL${if (url.startsWith("/")) "" else "/"}$url"
         val req = Request.Builder()
             .url(fullUrl)
             .header("Referer", referer)
             .build()
         okHttp.newCall(req).execute().use { res ->
+            if (requireSuccess && !res.isSuccessful) {
+                throw java.io.IOException("HTTP ${res.code} für $fullUrl")
+            }
             val body = res.body?.string().orEmpty()
             return res.request.url.toString() to body
         }

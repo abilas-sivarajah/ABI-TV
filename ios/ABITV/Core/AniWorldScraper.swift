@@ -12,6 +12,9 @@ public enum AniWorldScraper {
     private static var detailCache: [String: AnimeDetail] = [:]
     private static var coverCache: [String: String] = [:]
     private static var atoZCatalog: [CatalogEntry]?
+    /// Startseite kurz merken: "Neu" liest dasselbe Regal und soll die Seite nicht ein zweites Mal laden.
+    private static var homeHtmlCache: (loadedAt: Date, html: String)?
+    private static let homeCacheSeconds: TimeInterval = 120
 
     public static let genreCategories: [(String, String)] = [
         ("beliebt", "🔥 Beliebte Animes"),
@@ -31,8 +34,18 @@ public enum AniWorldScraper {
         ("sport", "⚽ Sport")
     ]
 
+    private static func fetchHomeHtml(allowCached: Bool) async throws -> String {
+        if allowCached, let cached = lock.withLock({ homeHtmlCache }),
+           Date().timeIntervalSince(cached.loadedAt) < homeCacheSeconds {
+            return cached.html
+        }
+        let (_, html) = try await HttpClient.getHtml(HttpClient.baseUrl, requireSuccess: true)
+        lock.withLock { homeHtmlCache = (Date(), html) }
+        return html
+    }
+
     public static func fetchHomeCatalog() async throws -> [CatalogSection] {
-        let (_, html) = try await HttpClient.getHtml(HttpClient.baseUrl)
+        let html = try await fetchHomeHtml(allowCached: false)
         var sections = parseHomeSections(html)
         if sections.isEmpty {
             let popular = (try? await fetchCategoryOrGenre("beliebt")) ?? []
@@ -111,12 +124,13 @@ public enum AniWorldScraper {
         // "/neu" liefert seit dem Redesign 404 – Neuheiten liegen im "Neu auf AniWorld"-Regal der Startseite
         if lower == "neu" || lower == "new" {
             if page > 1 { return [] }
-            let (_, html) = try await HttpClient.getHtml(HttpClient.baseUrl)
-            if let newShelf = HtmlParser.elements(in: html, withClass: "v2-shelf__track")
-                .first(where: { HtmlParser.attr($0.openTag, "aria-label") == "Neu auf AniWorld" }) {
-                return parseCoverListItems(newShelf.html)
+            let html = try await fetchHomeHtml(allowCached: true)
+            // Ohne das Regal lieber nichts zeigen als beliebige Titel der Startseite als "neu"
+            guard let newShelf = HtmlParser.elements(in: html, withClass: "v2-shelf__track")
+                .first(where: { HtmlParser.attr($0.openTag, "aria-label") == "Neu auf AniWorld" }) else {
+                return []
             }
-            return parseCoverListItems(html)
+            return parseCoverListItems(newShelf.html)
         }
 
         let path: String
@@ -126,8 +140,10 @@ public enum AniWorldScraper {
         case "komoedie": path = "/genre/komodie"
         default: path = "/genre/\(lower)"
         }
-        let pagedPath = page > 1 && path.hasPrefix("/genre/") ? "\(path)?page=\(page)" : path
-        let (_, html) = try await HttpClient.getHtml(pagedPath)
+        // Nur Genres sind seitenweise; "Beliebt" ist eine einzige Liste – Seite 2 wäre wieder Seite 1
+        if page > 1 && !path.hasPrefix("/genre/") { return [] }
+        let pagedPath = page > 1 ? "\(path)?page=\(page)" : path
+        let (_, html) = try await HttpClient.getHtml(pagedPath, requireSuccess: true)
         return parseCoverListItems(html)
     }
 
@@ -193,15 +209,7 @@ public enum AniWorldScraper {
     }
 
     private static func normalizeAniWorldPath(_ path: String) -> String {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("https://aniworld.to/anime/stream/") ||
-            trimmed.hasPrefix("http://aniworld.to/anime/stream/") {
-            return trimmed.replacingOccurrences(of: "/anime/stream/", with: "/anime/")
-        }
-        if trimmed.hasPrefix("/anime/stream/") {
-            return "/anime/" + String(trimmed.dropFirst("/anime/stream/".count))
-        }
-        return trimmed
+        AniWorldPaths.normalize(path)
     }
 
     private static func extractImageUrl(from imgTag: String) -> String {
@@ -247,7 +255,7 @@ public enum AniWorldScraper {
         if let cached = lock.withLock({ atoZCatalog }), !cached.isEmpty {
             return cached
         }
-        guard let (_, html) = try? await HttpClient.getHtml("/animes") else {
+        guard let (_, html) = try? await HttpClient.getHtml("/animes", requireSuccess: true) else {
             return []
         }
         let entries = parseAtoZ(html)
@@ -390,7 +398,7 @@ public enum AniWorldScraper {
             return existing
         }
 
-        guard let (_, html) = try? await HttpClient.getHtml("/anime/\(slug)") else {
+        guard let (_, html) = try? await HttpClient.getHtml("/anime/\(slug)", requireSuccess: true) else {
             return ""
         }
         let url = extractDetailCover(html)
@@ -427,7 +435,7 @@ public enum AniWorldScraper {
             return cached
         }
 
-        let (finalUrl, html) = try await HttpClient.getHtml(targetPath)
+        let (finalUrl, html) = try await HttpClient.getHtml(targetPath, requireSuccess: true)
         let effectivePath = finalUrl.hasPrefix(HttpClient.baseUrl)
             ? String(finalUrl.dropFirst(HttpClient.baseUrl.count))
             : targetPath
@@ -437,7 +445,10 @@ public enum AniWorldScraper {
             html: html
         )
 
-        lock.withLock { detailCache[targetPath] = detail }
+        // Leere Ergebnisse (z. B. Schutzseite statt Anime) nicht bis zum App-Neustart festhalten
+        if !detail.episodes.isEmpty || !detail.seasons.isEmpty {
+            lock.withLock { detailCache[targetPath] = detail }
+        }
         return detail
     }
 
@@ -560,18 +571,25 @@ public enum AniWorldScraper {
         var seenSeasons = Set<String>()
         var activeSeasonLabel: String?
 
+        // Wie Kotlin (a[data-season-pill], a[href*="/anime/<slug>/staffel-"]): zuerst die Staffel-Knöpfe, dann
+        // weitere Staffel-Links – auch mit "/" am Ende, Parametern oder voller Adresse
         let escapedSlug = NSRegularExpression.escapedPattern(for: slug)
-        let v2SeasonMatches = HtmlParser.allMatches(
+        let pillAnchors = HtmlParser.elements(in: html, withAttribute: "data-season-pill")
+            .filter { $0.openTag.range(of: #"^<a\b"#, options: [.regularExpression, .caseInsensitive]) != nil }
+            .map { (openTag: $0.openTag, labelHtml: $0.html) }
+        let linkAnchors = HtmlParser.allMatches(
             in: html,
-            pattern: #"(<a\b[^>]*href=["'](?:/anime/\#(escapedSlug)/staffel-\d+|https?://aniworld\.to/anime/\#(escapedSlug)/staffel-\d+)["'][^>]*>(.*?)</a>)"#
-        )
-        for m in v2SeasonMatches {
-            guard m.count > 2 else { continue }
-            let aTag = m[1]
+            pattern: #"(<a\b[^>]*href=["'][^"']*/anime/\#(escapedSlug)/staffel-\d+[^"']*["'][^>]*>)(.*?)</a>"#
+        ).compactMap { m -> (openTag: String, labelHtml: String)? in
+            m.count > 2 ? (openTag: m[1], labelHtml: m[2]) : nil
+        }
+        for anchor in pillAnchors + linkAnchors {
+            let aTag = anchor.openTag
             let href = normalizeAniWorldPath(HtmlParser.attr(aTag, "href"))
             guard !href.isEmpty, !href.contains("/episode-"), seenSeasons.insert(href).inserted else { continue }
-            let seasonPart = href.components(separatedBy: "/").last ?? ""
-            let rawLabel = HtmlParser.stripTagsAndDecode(m[2])
+            let pathOnly = href.components(separatedBy: "?").first ?? href
+            let seasonPart = pathOnly.split(separator: "/").last.map(String.init) ?? ""
+            let rawLabel = HtmlParser.stripTagsAndDecode(anchor.labelHtml)
             let label = !rawLabel.isEmpty ? rawLabel : (seasonPart == "staffel-0" ? "Filme" : seasonPart.replacingOccurrences(of: "staffel-", with: ""))
             let isMovies = label.caseInsensitiveCompare("Filme") == .orderedSame || seasonPart == "staffel-0"
             seasons.append(SeasonLink(label: label, path: href, isMovies: isMovies))
@@ -726,7 +744,7 @@ public enum AniWorldScraper {
 
     public static func fetchEpisodeHosters(_ episodePath: String) async throws -> [HosterLink] {
         let normalizedPath = normalizeAniWorldPath(episodePath)
-        let (_, html) = try await HttpClient.getHtml(normalizedPath)
+        let (_, html) = try await HttpClient.getHtml(normalizedPath, requireSuccess: true)
         return parseEpisodeHosters(html)
     }
 
@@ -734,19 +752,20 @@ public enum AniWorldScraper {
         var hosters: [HosterLink] = []
         var seenKeys = Set<String>()
 
-        // 1. Neues v2-Layout: button.link-box[data-play-url]
-        let v2Buttons = HtmlParser.allMatches(
-            in: html,
-            pattern: #"(<button\b[^>]*data-play-url=[^>]*>)"#
-        )
-        for m in v2Buttons {
-            guard let btn = m.first else { continue }
+        // 1. Neues v2-Layout: button[data-play-url] oder beliebiges Element mit
+        //    [data-play-url][data-provider-name] – wie in Kotlin
+        for element in HtmlParser.elements(in: html, withAttribute: "data-play-url") {
+            let btn = element.openTag
+            let isButton = btn.range(of: #"^<button\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            let hasProvider = btn.range(of: #"(?<![\w-])data-provider-name\s*="#, options: [.regularExpression, .caseInsensitive]) != nil
+            guard isButton || hasProvider else { continue }
             let redirect = HtmlParser.attr(btn, "data-play-url")
             guard !redirect.isEmpty else { continue }
             guard let language = parseV2HosterLanguage(btn) else { continue }
 
             let provider = HtmlParser.attr(btn, "data-provider-name")
-            let hosterName = provider.isEmpty ? "Stream" : provider
+            let itemText = HtmlParser.elements(in: element.html, withClass: "hb-item__text").first?.text ?? ""
+            let hosterName = !provider.isEmpty ? provider : (!itemText.isEmpty ? itemText : "Stream")
             let dedupeKey = "\(language.langKey)|\(hosterName)|\(redirect)"
             guard seenKeys.insert(dedupeKey).inserted else { continue }
 

@@ -206,7 +206,8 @@ public struct DetailView: View {
                     }
 
                     if let rating = detail?.rating, !rating.isEmpty {
-                        Text("★ \(rating)")
+                        // AniWorld v2 liefert Likes in Prozent ("95 % (28.887)"), andere Quellen Sterne ("4.5 / 5")
+                        Text(rating.contains("%") ? "👍 \(rating)" : "★ \(rating)")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(AbiTheme.accentCyan)
                     }

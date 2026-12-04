@@ -214,6 +214,60 @@ final class ABITVTests: XCTestCase {
         XCTAssertEqual(v2Hosters[1].language, .gerSub)
     }
 
+    func testAniWorldV2SeasonsAndHostersLikeKotlin() {
+        // Staffel-Knöpfe auch ohne passenden href-Aufbau, Staffel-Links mit "/" am Ende bzw. voller Adresse
+        let detailHtml = """
+        <h1 class="series-hero__title">Naruto</h1>
+        <a href="/anime/naruto/staffel-1/" data-season-pill="1" class="is-current">1</a>
+        <a href="https://aniworld.to/anime/naruto/staffel-2?ref=x">2</a>
+        <a href="/anime/naruto/staffel-2/episode-3">Folge 3</a>
+        """
+        let detail = AniWorldScraper.parseAnimeDetail(slug: "naruto", currentPath: "/anime/naruto", html: detailHtml)
+        XCTAssertEqual(detail.seasons.map(\.label), ["1", "2"])
+        XCTAssertEqual(detail.seasons.map(\.path), ["/anime/naruto/staffel-1/", "https://aniworld.to/anime/naruto/staffel-2?ref=x"])
+
+        // Hoster auch als <a> mit data-provider-name, Name notfalls aus .hb-item__text
+        let hosterHtml = """
+        <button type="button" class="link-box" data-play-url="/r?t=abc" data-provider-name="Filemoon" data-language-id="3"></button>
+        <a class="hb-item" data-play-url="/r?t=vid&amp;x=1" data-provider-name="" data-language-id="2"><span class="hb-item__text">Vidmoly</span></a>
+        <div data-play-url="/r?t=ohne-namen" data-language-id="1"></div>
+        """
+        let hosters = AniWorldScraper.parseEpisodeHosters(hosterHtml)
+        XCTAssertEqual(hosters.map(\.hosterName), ["Vidmoly", "Filemoon"])
+        XCTAssertEqual(hosters[0].redirectPath, "/r?t=vid&x=1")
+        XCTAssertEqual(hosters[0].language, .engSub)
+    }
+
+    func testAniWorldLegacyPathsAreMigrated() {
+        XCTAssertEqual(AniWorldPaths.normalize("/anime/stream/one-piece/staffel-1/episode-5"), "/anime/one-piece/staffel-1/episode-5")
+        XCTAssertEqual(AniWorldPaths.normalize("https://aniworld.to/anime/stream/one-piece/staffel-2"), "https://aniworld.to/anime/one-piece/staffel-2")
+        XCTAssertEqual(AniWorldPaths.normalize("/anime/stream/one-piece/filme/film-3"), "/anime/one-piece/staffel-0/episode-3")
+        XCTAssertEqual(AniWorldPaths.normalize("/anime/stream/one-piece/filme"), "/anime/one-piece/staffel-0")
+        XCTAssertEqual(AniWorldPaths.normalize("/anime/one-piece/staffel-1/episode-5"), "/anime/one-piece/staffel-1/episode-5")
+        XCTAssertEqual(AniWorldPaths.normalize("/serie/stream/the-office/staffel-1/episode-1"), "/serie/stream/the-office/staffel-1/episode-1")
+
+        // Gespeicherte Daten aus der Zeit vor dem Redesign
+        let store = InMemoryKeyValueStore()
+        store.putStringSet("watched_episodes_v1", value: ["/anime/stream/one-piece/staffel-1/episode-5", "/serie/stream/x/staffel-1/episode-1"])
+        let oldEntry = WatchProgressEntry(
+            animeSlug: "one-piece", animeTitle: "One Piece", coverUrl: "", seasonLabel: "1",
+            episodeNumber: 6, episodeTitle: "", episodePath: "/anime/stream/one-piece/staffel-1/episode-6",
+            preferredLangKey: 1, positionMs: 60_000, durationMs: 1_400_000, updatedAt: 1
+        )
+        let json = String(data: try! JSONEncoder().encode([oldEntry]), encoding: .utf8)!
+        store.putString("progress_v1", value: json)
+
+        let storage = LocalStorage(store: store)
+        XCTAssertTrue(storage.watchedEpisodes.contains("/anime/one-piece/staffel-1/episode-5"))
+        XCTAssertTrue(storage.isEpisodeWatched("/anime/stream/one-piece/staffel-1/episode-5"))
+        XCTAssertTrue(store.getStringSet("watched_episodes_v1", default: []).contains("/serie/stream/x/staffel-1/episode-1"))
+        XCTAssertFalse(store.getStringSet("watched_episodes_v1", default: []).contains("/anime/stream/one-piece/staffel-1/episode-5"))
+        XCTAssertEqual(storage.progressList.first?.episodePath, "/anime/one-piece/staffel-1/episode-6")
+        XCTAssertEqual(storage.getSavedPositionForEpisode("/anime/one-piece/staffel-1/episode-6"), 60_000)
+        XCTAssertTrue(store.getString("progress_v1", default: nil)?.contains("anime\\/one-piece\\/staffel-1\\/episode-6") == true
+            || store.getString("progress_v1", default: nil)?.contains("anime/one-piece/staffel-1/episode-6") == true)
+    }
+
     // MARK: - Filmpalast Parsing
 
     func testFilmpalastParseArticlesAndStreamLinks() {
