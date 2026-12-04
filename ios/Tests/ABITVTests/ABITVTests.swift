@@ -132,6 +132,88 @@ final class ABITVTests: XCTestCase {
         XCTAssertEqual(links[1].language, .gerSub)
     }
 
+    func testAniWorldV2Parsing() {
+        let homeHtml = """
+        <ul class="v2-shelf__track" aria-label="Angesagt – Aktuell">
+            <li class="v2-shelf__item">
+                <a href="/anime/overgeared" class="v2-poster v2-poster--ranked">
+                    <img src="/media/images/channel/mobile/overgeared?format=jpg" alt="">
+                    <span class="v2-poster__title" title="Overgeared"><span class="visually-hidden">1. </span>Overgeared</span>
+                </a>
+            </li>
+        </ul>
+        <ul class="v2-shelf__track" aria-label="Angesagt – Heute">
+            <li><a href="/anime/skip-me" class="v2-poster"><img src="/media/images/channel/mobile/x?format=jpg"><span class="v2-poster__title" title="Skip">Skip</span></a></li>
+        </ul>
+        <ul class="v2-shelf__track" aria-label="Neu auf AniWorld">
+            <li>
+                <a href="/anime/false-memory" class="v2-poster">
+                    <img data-src="/media/images/channel/desktop/false-memory?format=jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" alt="False Memory">
+                    <span class="v2-poster__title" title="False Memory">False Memory</span>
+                    <span class="v2-poster__sub">Actiondrama</span>
+                </a>
+            </li>
+        </ul>
+        """
+        let sections = AniWorldScraper.parseHomeSections(homeHtml)
+        XCTAssertEqual(sections.map(\.title), ["🔥 Angesagt", "✨ Neu auf AniWorld"])
+        XCTAssertEqual(sections[0].items.first?.slug, "overgeared")
+        XCTAssertEqual(sections[0].items.first?.title, "Overgeared")
+        XCTAssertEqual(sections[1].items.first?.coverUrl, "https://aniworld.to/media/images/channel/desktop/false-memory?format=jpg")
+        XCTAssertEqual(sections[1].items.first?.genreOrSubtitle, "Actiondrama")
+
+        let detailHtml = """
+        <html>
+        <head><meta property="og:image" content="https://aniworld.to/media/images/backdrop/orig/one-piece"></head>
+        <body>
+        <img data-src="/media/images/channel/desktop/one-piece?format=jpg" src="data:image/gif;base64,AAA" alt="One Piece">
+        <h1 class="series-hero__title fw-bold">One Piece</h1>
+        <p class="series-hero__meta"><a href="/jahr/1999">1999</a> – <a href="/jahr/2026">2026</a> · FSK 16</p>
+        <span class="series-hero__likes"><span aria-hidden="true">95 % (28.887)</span></span>
+        <div class="series-hero__genres"><a href="/genre/action">Action</a><a href="/genre/abenteuer">Abenteuer</a></div>
+        <p class="series-desc"><span data-desc-body>Reichtum, Macht und Ruhm.</span></p>
+        <a href="/anime/one-piece/staffel-0" data-season-pill="0">Filme</a>
+        <a href="/anime/one-piece/staffel-1" class="is-current" aria-current="page" data-season-pill="1">1</a>
+        <table><tbody>
+            <tr class="episode-row" onclick="window.location='/anime/one-piece/staffel-1/episode-1'">
+                <th class="episode-number-cell">1</th>
+                <td><strong class="episode-title-ger">Hier kommt Ruffy!</strong><span class="episode-title-eng">I'm Luffy!</span></td>
+                <td class="episode-language-cell">
+                    <span class="lang-chip lang-chip--dub"><svg title="Deutsch"><use href="#icon-flag-german"></use></svg><span class="lang-chip__txt">DUB</span></span>
+                    <span class="lang-chip lang-chip--sub"><svg title="Deutsch"><use href="#icon-flag-german"></use></svg><span class="lang-chip__txt">SUB</span></span>
+                    <span class="lang-chip lang-chip--sub"><svg title="Englisch"><use href="#icon-flag-english"></use></svg><span class="lang-chip__txt">SUB</span></span>
+                </td>
+            </tr>
+        </tbody></table>
+        </body></html>
+        """
+        let detail = AniWorldScraper.parseAnimeDetail(slug: "one-piece", currentPath: "/anime/one-piece", html: detailHtml)
+        XCTAssertEqual(detail.title, "One Piece")
+        XCTAssertEqual(detail.coverUrl, "https://aniworld.to/media/images/channel/desktop/one-piece?format=jpg")
+        XCTAssertEqual(detail.backdropUrl, "https://aniworld.to/media/images/backdrop/orig/one-piece")
+        XCTAssertEqual(detail.years, "1999 – 2026")
+        XCTAssertEqual(detail.ageRating, "FSK 16")
+        XCTAssertEqual(detail.rating, "95 % (28.887)")
+        XCTAssertEqual(detail.genres, ["Action", "Abenteuer"])
+        XCTAssertEqual(detail.seasons.count, 2)
+        XCTAssertTrue(detail.seasons[0].isMovies)
+        XCTAssertEqual(detail.episodes.count, 1)
+        XCTAssertEqual(detail.episodes[0].path, "/anime/one-piece/staffel-1/episode-1")
+        XCTAssertEqual(detail.episodes[0].languages, [.gerDub, .gerSub, .engSub])
+
+        let v2EpisodeHtml = """
+        <button type="button" class="link-box" data-play-url="/r?t=abc" data-provider-name="Filemoon" data-language-id="3"></button>
+        <button type="button" class="link-box" data-play-url="/r?t=xyz" data-provider-name="VOE" data-language-id="1"></button>
+        """
+        let v2Hosters = AniWorldScraper.parseEpisodeHosters(v2EpisodeHtml)
+        XCTAssertEqual(v2Hosters.count, 2)
+        XCTAssertEqual(v2Hosters[0].hosterName, "VOE")
+        XCTAssertEqual(v2Hosters[0].language, .gerDub)
+        XCTAssertEqual(v2Hosters[0].redirectPath, "/r?t=xyz")
+        XCTAssertEqual(v2Hosters[1].hosterName, "Filemoon")
+        XCTAssertEqual(v2Hosters[1].language, .gerSub)
+    }
+
     // MARK: - Filmpalast Parsing
 
     func testFilmpalastParseArticlesAndStreamLinks() {

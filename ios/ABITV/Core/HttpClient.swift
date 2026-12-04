@@ -225,7 +225,12 @@ public final class HttpClient: @unchecked Sendable {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return ""
         }
-        let upgraded = raw.replacingOccurrences(of: "_150x225.", with: "_220x330.")
+        if raw.lowercased().hasPrefix("data:") {
+            return ""
+        }
+        let upgraded = raw
+            .replacingOccurrences(of: "_150x225.", with: "_220x330.")
+            .replacingOccurrences(of: "/media/images/channel/thumb/", with: "/media/images/channel/mobile/")
         if upgraded.hasPrefix("http") {
             return upgraded
         } else if upgraded.hasPrefix("//") {

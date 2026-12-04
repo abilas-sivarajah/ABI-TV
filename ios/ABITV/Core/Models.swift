@@ -163,9 +163,13 @@ public struct AnimeCard: Codable, Hashable, Identifiable, Sendable {
             var s = slug
             if s.hasPrefix("https://aniworld.to") {
                 s = String(s.dropFirst("https://aniworld.to".count))
+            } else if s.hasPrefix("http://aniworld.to") {
+                s = String(s.dropFirst("http://aniworld.to".count))
             }
             if s.hasPrefix("/anime/stream/") {
                 s = String(s.dropFirst("/anime/stream/".count))
+            } else if s.hasPrefix("/anime/") {
+                s = String(s.dropFirst("/anime/".count))
             }
             if let slashIdx = s.firstIndex(of: "/") {
                 s = String(s[..<slashIdx])
@@ -180,7 +184,7 @@ public struct AnimeCard: Codable, Hashable, Identifiable, Sendable {
         } else if isSto {
             return "/serie/\(SerienStreamRef.bareSlug(slug))"
         } else {
-            return "/anime/stream/\(cleanSlug)"
+            return "/anime/\(cleanSlug)"
         }
     }
 }

@@ -1,6 +1,5 @@
 package de.aniworld.tv.data.remote
 
-import com.google.gson.JsonParser
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.CatalogSection
@@ -13,10 +12,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
-import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.util.concurrent.ConcurrentHashMap
 
 object AniWorldScraper {
@@ -31,7 +29,7 @@ object AniWorldScraper {
         "abenteuer" to "🗺️ Abenteuer",
         "fantasy" to "🪄 Fantasy",
         "romanze" to "❤️ Romanze",
-        "komoedie" to "😂 Komödie",
+        "komodie" to "😂 Komödie",
         "drama" to "🎭 Drama",
         "mystery" to "🕵️ Mystery",
         "scifi" to "🚀 Sci-Fi",
@@ -45,103 +43,201 @@ object AniWorldScraper {
     suspend fun fetchHomeCatalog(): List<CatalogSection> = withContext(Dispatchers.IO) {
         val (_, html) = HttpClient.getHtml(HttpClient.BASE_URL)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
-        val sections = mutableListOf<CatalogSection>()
-
-        // 1. Carousels auf der Startseite ("Beliebt bei AniWorld", "Neue Animes", "Derzeit beliebt")
-        doc.select(".carousel").forEachIndexed { idx, carousel ->
-            val heading = carousel.selectFirst("h2")?.text()?.trim().orEmpty()
-            val cards = parseCoverListItems(carousel)
-            if (heading.isNotBlank() && cards.isNotEmpty()) {
-                sections.add(
-                    CatalogSection(
-                        id = "home_carousel_$idx",
-                        title = heading,
-                        items = cards
-                    )
-                )
-            }
-        }
-
-        // 2. "Das sehen andere AniWorld Nutzer"
-        val watchingNow = doc.select(".seriesListContainer").lastOrNull()?.let { container ->
-            parseCoverListItems(container)
-        }.orEmpty()
-        if (watchingNow.isNotEmpty()) {
-            sections.add(
-                CatalogSection(
-                    id = "home_watching_now",
-                    title = "👀 Das sehen andere Nutzer gerade",
-                    items = watchingNow
-                )
-            )
-        }
+        val sections = parseHomeSections(doc)
 
         // Falls auf der Startseite etwas leer war, Beliebte Animes nachladen
         if (sections.isEmpty()) {
             val popular = fetchCategoryOrGenre("beliebt")
             if (popular.isNotEmpty()) {
-                sections.add(CatalogSection("popular", "Beliebte Animes", popular))
+                sections.add(CatalogSection("popular", "🔥 Beliebte Animes", popular))
             }
         }
 
         sections
     }
 
-    /** Titel einer Liste/eines Genres; Genres blättert AniWorld mit "/genre/action/2", "/3" … (30 je Seite). */
-    suspend fun fetchCategoryOrGenre(categoryKey: String, page: Int = 1): List<AnimeCard> = withContext(Dispatchers.IO) {
-        val basePath = when (categoryKey.lowercase()) {
-            "beliebt", "popular" -> "/beliebte-animes"
-            "neu", "new" -> "/neu"
-            "isekai" -> "/genre/fantasy"
-            else -> "/genre/${categoryKey.lowercase()}"
+    internal fun parseHomeSections(doc: Document): MutableList<CatalogSection> {
+        val sections = mutableListOf<CatalogSection>()
+
+        // 1. Neues AniWorld-v2-Layout: horizontale Regale (ul.v2-shelf__track[aria-label])
+        val shelves = doc.select("ul.v2-shelf__track[aria-label]")
+        if (shelves.isNotEmpty()) {
+            val skipLabels = setOf("Angesagt – Heute", "Angesagt – Woche")
+            shelves.forEachIndexed { idx, shelf ->
+                val rawLabel = shelf.attr("aria-label").trim()
+                if (rawLabel in skipLabels) return@forEachIndexed
+                val cards = parseCoverListItems(shelf)
+                if (cards.isEmpty()) return@forEachIndexed
+                val title = when (rawLabel) {
+                    "Angesagt – Aktuell" -> "🔥 Angesagt"
+                    "Neu auf AniWorld" -> "✨ Neu auf AniWorld"
+                    "Angesagt – Monat" -> "🏆 Beliebt diesen Monat"
+                    "Entdecken" -> "🧭 Entdecken"
+                    else -> rawLabel.ifBlank { "Animes" }
+                }
+                sections.add(
+                    CatalogSection(
+                        id = "home_shelf_$idx",
+                        title = title,
+                        items = cards
+                    )
+                )
+            }
         }
-        val path = if (page > 1 && basePath.startsWith("/genre/")) "$basePath/$page" else basePath
+
+        // 2. Fallback für älteres Layout (.carousel & .seriesListContainer)
+        if (sections.isEmpty()) {
+            doc.select(".carousel").forEachIndexed { idx, carousel ->
+                val heading = carousel.selectFirst("h2")?.text()?.trim().orEmpty()
+                val cards = parseCoverListItems(carousel)
+                if (heading.isNotBlank() && cards.isNotEmpty()) {
+                    sections.add(
+                        CatalogSection(
+                            id = "home_carousel_$idx",
+                            title = heading,
+                            items = cards
+                        )
+                    )
+                }
+            }
+
+            val watchingNow = doc.select(".seriesListContainer").lastOrNull()?.let { container ->
+                parseCoverListItems(container)
+            }.orEmpty()
+            if (watchingNow.isNotEmpty()) {
+                sections.add(
+                    CatalogSection(
+                        id = "home_watching_now",
+                        title = "👀 Das sehen andere Nutzer gerade",
+                        items = watchingNow
+                    )
+                )
+            }
+        }
+
+        return sections
+    }
+
+    /** Titel einer Liste/eines Genres; Genres blättert AniWorld v2 mit "?page=2", "?page=3" … (30 je Seite). */
+    suspend fun fetchCategoryOrGenre(categoryKey: String, page: Int = 1): List<AnimeCard> = withContext(Dispatchers.IO) {
+        val lower = categoryKey.lowercase()
+        // "/neu" liefert seit dem Redesign 404 – Neuheiten liegen im "Neu auf AniWorld"-Regal der Startseite
+        if (lower == "neu" || lower == "new") {
+            if (page > 1) return@withContext emptyList()
+            val (_, html) = HttpClient.getHtml(HttpClient.BASE_URL)
+            val doc = Jsoup.parse(html, HttpClient.BASE_URL)
+            val newShelf = doc.selectFirst("ul.v2-shelf__track[aria-label=\"Neu auf AniWorld\"]")
+            return@withContext parseCoverListItems(newShelf ?: doc)
+        }
+
+        val basePath = when (lower) {
+            "beliebt", "popular" -> "/beliebte-animes"
+            "isekai" -> "/genre/fantasy"
+            "komoedie" -> "/genre/komodie"
+            else -> "/genre/$lower"
+        }
+        val path = if (page > 1 && basePath.startsWith("/genre/")) "$basePath?page=$page" else basePath
         val (_, html) = HttpClient.getHtml(path)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
         parseCoverListItems(doc)
     }
 
-    private fun parseCoverListItems(root: org.jsoup.nodes.Element): List<AnimeCard> {
+    internal fun parseCoverListItems(root: Element): List<AnimeCard> {
         val seen = HashSet<String>()
         val result = mutableListOf<AnimeCard>()
 
-        val anchors = root.select("a[href^=\"/anime/stream/\"]")
+        val anchors = root.select(
+            "a[href^=\"/anime/\"], a[href^=\"https://aniworld.to/anime/\"], a[href^=\"http://aniworld.to/anime/\"]"
+        )
         for (a in anchors) {
             val href = a.attr("href").trim()
-            if (href.isBlank()) continue
-            val cleanSlug = href
-                .removePrefix("https://aniworld.to")
-                .removePrefix("/anime/stream/")
-                .substringBefore("/")
-                .trim()
-            if (cleanSlug.isBlank() || !seen.add(cleanSlug)) continue
+            if (href.isBlank() || href.contains("/staffel-") || href.contains("/episode-")) continue
+
+            val cleanSlug = extractSlug(href)
+            if (cleanSlug.isBlank() || cleanSlug in seen) continue
 
             val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img")
-            val rawImg = img?.attr("data-src")?.takeIf { it.isNotBlank() }
-                ?: img?.attr("src").orEmpty()
-            val coverUrl = HttpClient.normalizeImageUrl(rawImg)
-            if (coverUrl.isNotBlank()) {
-                coverCache[cleanSlug] = coverUrl
-            }
+            val coverUrl = extractImageUrl(img)
+            if (coverUrl.isBlank()) continue
 
-            val title = a.selectFirst("h3")?.text()?.trim()
-                ?: a.attr("title").substringBefore(" Stream").substringBefore(" Anime").trim()
-                    .ifBlank { cleanSlug.replace("-", " ").replaceFirstChar { it.uppercase() } }
+            seen.add(cleanSlug)
+            coverCache[cleanSlug] = coverUrl
 
-            val genre = a.selectFirst("small")?.text()?.trim().orEmpty()
+            val title = extractCardTitle(a, img, cleanSlug)
+            val genre = a.selectFirst(".v2-poster__sub")?.text()?.trim()
+                ?: a.selectFirst("small")?.text()?.trim()
+                ?: ""
 
-            if (coverUrl.isNotBlank()) {
-                result.add(
-                    AnimeCard(
-                        slug = cleanSlug,
-                        title = cleanTitle(title),
-                        coverUrl = coverUrl,
-                        genreOrSubtitle = genre
-                    )
+            result.add(
+                AnimeCard(
+                    slug = cleanSlug,
+                    title = cleanTitle(title),
+                    coverUrl = coverUrl,
+                    genreOrSubtitle = genre
                 )
-            }
+            )
         }
         return result
+    }
+
+    private fun extractSlug(raw: String): String = raw
+        .trim()
+        .removePrefix("https://aniworld.to")
+        .removePrefix("http://aniworld.to")
+        .removePrefix("/anime/stream/")
+        .removePrefix("/anime/")
+        .substringBefore("/")
+        .substringBefore("?")
+        .trim()
+
+    private fun normalizeAniWorldPath(path: String): String {
+        val trimmed = path.trim()
+        return when {
+            trimmed.startsWith("https://aniworld.to/anime/stream/") ->
+                trimmed.replaceFirst("/anime/stream/", "/anime/")
+            trimmed.startsWith("http://aniworld.to/anime/stream/") ->
+                trimmed.replaceFirst("/anime/stream/", "/anime/")
+            trimmed.startsWith("/anime/stream/") ->
+                "/anime/${trimmed.removePrefix("/anime/stream/")}"
+            else -> trimmed
+        }
+    }
+
+    private fun extractImageUrl(img: Element?): String {
+        if (img == null) return ""
+        val candidates = listOf(img.attr("data-src"), img.attr("src"))
+        for (raw in candidates) {
+            val normalized = HttpClient.normalizeImageUrl(raw)
+            if (normalized.isNotBlank()) return normalized
+        }
+        return ""
+    }
+
+    private fun extractCardTitle(a: Element, img: Element?, cleanSlug: String): String {
+        val posterTitleEl = a.selectFirst(".v2-poster__title")
+        val posterTitleAttr = posterTitleEl?.attr("title")?.trim().orEmpty()
+        if (posterTitleAttr.isNotBlank()) return posterTitleAttr
+
+        if (posterTitleEl != null) {
+            val clone = posterTitleEl.clone()
+            clone.select(".visually-hidden").remove()
+            val text = clone.text().trim()
+            if (text.isNotBlank()) return text
+        }
+
+        val h3 = a.selectFirst("h3")?.text()?.trim().orEmpty()
+        if (h3.isNotBlank()) return h3
+
+        val imgAlt = img?.attr("alt")?.trim().orEmpty()
+        if (imgAlt.isNotBlank()) return imgAlt
+
+        val anchorTitle = a.attr("title")
+            .substringBefore(" Stream")
+            .substringBefore(" Anime")
+            .trim()
+        if (anchorTitle.isNotBlank()) return anchorTitle
+
+        return cleanSlug.replace("-", " ").replaceFirstChar { it.uppercase() }
     }
 
     // ------------------- Suche in der kompletten A–Z-Liste -------------------
@@ -158,89 +254,82 @@ object AniWorldScraper {
         val entries = withContext(Dispatchers.IO) {
             runCatching {
                 val (_, html) = HttpClient.getHtml("/animes")
-                Jsoup.parse(html, HttpClient.BASE_URL)
-                    .select("a[href^=\"/anime/stream/\"][data-alternative-title]")
-                    .mapNotNull { a ->
-                        val slug = a.attr("href").removePrefix("/anime/stream/").trim('/')
-                        if (slug.isBlank() || slug.contains('/')) return@mapNotNull null
-                        val title = a.text().replace("‌", "").replace("​", "").trim()
-                        if (title.isBlank()) return@mapNotNull null
-                        val alternatives = a.attr("data-alternative-title").split(',').map { it.trim() }.filter { it.isNotBlank() }
-                        CatalogEntry(AnimeCard(slug = slug, title = title, coverUrl = coverCache[slug].orEmpty()), alternatives)
-                    }
-                    .distinctBy { it.card.slug }
+                parseAtoZ(Jsoup.parse(html, HttpClient.BASE_URL))
             }.getOrDefault(emptyList())
         }
         if (entries.isNotEmpty()) atoZCatalog = entries
         entries
     }
 
+    private fun parseAtoZ(doc: Document): List<CatalogEntry> {
+        // Neues Layout: <li class="series-item" data-search="..."><a href="/anime/<slug>">Titel</a></li>
+        val v2Entries = doc.select("li.series-item").mapNotNull { li ->
+            val a = li.selectFirst("a[href^=\"/anime/\"]") ?: return@mapNotNull null
+            val href = a.attr("href").trim()
+            if (href.contains("/staffel-") || href.contains("/episode-")) return@mapNotNull null
+            val slug = extractSlug(href)
+            if (slug.isBlank()) return@mapNotNull null
+            val title = a.text().replace("\u200C", "").replace("\u200B", "").trim()
+            if (title.isBlank()) return@mapNotNull null
+            val alternatives = li.attr("data-search")
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            CatalogEntry(
+                AnimeCard(slug = slug, title = title, coverUrl = coverCache[slug].orEmpty()),
+                alternatives
+            )
+        }.distinctBy { it.card.slug }
+
+        if (v2Entries.isNotEmpty()) return v2Entries
+
+        // Fallback für älteres Layout
+        return doc.select("a[href^=\"/anime/stream/\"][data-alternative-title]")
+            .mapNotNull { a ->
+                val slug = extractSlug(a.attr("href"))
+                if (slug.isBlank()) return@mapNotNull null
+                val title = a.text().replace("\u200C", "").replace("\u200B", "").trim()
+                if (title.isBlank()) return@mapNotNull null
+                val alternatives = a.attr("data-alternative-title")
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                CatalogEntry(
+                    AnimeCard(slug = slug, title = title, coverUrl = coverCache[slug].orEmpty()),
+                    alternatives
+                )
+            }
+            .distinctBy { it.card.slug }
+    }
+
     /**
      * Suche nach Wortanfängen in allen Animes (auch alternative Titel, z. B. japanische Namen).
-     * Fällt auf die Schnellsuche der Seite zurück, falls die A–Z-Liste nicht lädt.
      */
     suspend fun searchCatalog(query: String): List<AnimeCard> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
         val catalog = loadAtoZ()
-        if (catalog.isEmpty()) return TitleSearch.filterAndRank(searchAnimes(query), query)
-        val byTitle = catalog.mapNotNull { entry -> TitleSearch.matchPosition(entry.card.title, query)?.let { entry to it } }
+        if (catalog.isEmpty()) return emptyList()
+        val byTitle = catalog.mapNotNull { entry ->
+            TitleSearch.matchPosition(entry.card.title, trimmed)?.let { entry to it }
+        }
         val byAlternative = catalog.mapNotNull { entry ->
-            entry.alternativeTitles.mapNotNull { TitleSearch.matchPosition(it, query) }.minOrNull()?.let { entry to it + 100 }
+            entry.alternativeTitles
+                .mapNotNull { TitleSearch.matchPosition(it, trimmed) }
+                .minOrNull()
+                ?.let { entry to it + 100 }
         }
         return (byTitle + byAlternative)
             .sortedWith(compareBy<Pair<CatalogEntry, Int>>({ it.second }, { it.first.card.title.length }))
-            .map { (entry, _) -> entry.card.copy(coverUrl = coverCache[entry.card.slug].orEmpty().ifBlank { entry.card.coverUrl }) }
+            .map { (entry, _) ->
+                entry.card.copy(coverUrl = coverCache[entry.card.slug].orEmpty().ifBlank { entry.card.coverUrl })
+            }
             .distinctBy { it.slug }
             .take(40)
     }
 
     suspend fun searchAnimes(query: String): List<AnimeCard> = withContext(Dispatchers.IO) {
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) return@withContext emptyList()
-
-        val formBody = FormBody.Builder()
-            .add("keyword", trimmed)
-            .build()
-
-        val req = Request.Builder()
-            .url("${HttpClient.BASE_URL}/ajax/search")
-            .post(formBody)
-            .header("Referer", "${HttpClient.BASE_URL}/search")
-            .header("X-Requested-With", "XMLHttpRequest")
-            .build()
-
-        val jsonText = HttpClient.okHttp.newCall(req).execute().use { it.body?.string().orEmpty() }
-        val results = mutableListOf<AnimeCard>()
-        val seen = HashSet<String>()
-
-        runCatching {
-            val arr = JsonParser.parseString(jsonText).asJsonArray
-            for (elem in arr) {
-                if (!elem.isJsonObject) continue
-                val obj = elem.asJsonObject
-                val link = obj.get("link")?.asString.orEmpty()
-                if (!link.startsWith("/anime/stream/")) continue
-                // Die Schnellsuche liefert auch einzelne Folgen ("…/staffel-7/episode-4") – nur die Anime selbst
-                if (link.removePrefix("/anime/stream/").trim('/').contains('/')) continue
-
-                val slug = link.removePrefix("/anime/stream/").substringBefore("/").trim()
-                if (slug.isBlank() || !seen.add(slug)) continue
-
-                val rawTitle = obj.get("title")?.asString.orEmpty()
-                val title = Jsoup.parse(rawTitle).text().trim()
-                val rawDesc = obj.get("description")?.asString.orEmpty()
-                val desc = Jsoup.parse(rawDesc).text().trim()
-
-                results.add(
-                    AnimeCard(
-                        slug = slug,
-                        title = cleanTitle(title),
-                        coverUrl = coverCache[slug].orEmpty(),
-                        genreOrSubtitle = desc
-                    )
-                )
-            }
-        }
-
+        val results = searchCatalog(query).toMutableList()
         // Für die ersten 14 Suchergebnisse die echten Cover parallel nachladen, falls noch nicht im Cache
         coroutineScope {
             results.take(14).mapIndexed { index, card ->
@@ -254,17 +343,17 @@ object AniWorldScraper {
                 }
             }.forEach { it.await() }
         }
-
         results
     }
 
     private fun fetchCoverOnly(slug: String): String {
         coverCache[slug]?.let { if (it.isNotBlank()) return it }
-        val (_, html) = HttpClient.getHtml("/anime/stream/$slug")
+        val (_, html) = HttpClient.getHtml("/anime/$slug")
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
-        val img = doc.selectFirst(".seriesCoverBox img")
-        val raw = img?.attr("data-src")?.takeIf { it.isNotBlank() } ?: img?.attr("src").orEmpty()
-        val url = HttpClient.normalizeImageUrl(raw)
+        val img = doc.selectFirst(
+            "img[data-src*=\"/media/images/channel/\"], img[src*=\"/media/images/channel/\"], .seriesCoverBox img"
+        )
+        val url = extractImageUrl(img)
         if (url.isNotBlank()) coverCache[slug] = url
         return url
     }
@@ -273,110 +362,204 @@ object AniWorldScraper {
         slugOrPath: String,
         seasonPathOverride: String? = null
     ): AnimeDetail = withContext(Dispatchers.IO) {
-        val cleanSlug = slugOrPath
-            .removePrefix("https://aniworld.to")
-            .removePrefix("/anime/stream/")
-            .substringBefore("/")
-            .trim()
-
-        val targetPath = seasonPathOverride ?: "/anime/stream/$cleanSlug"
+        val cleanSlug = extractSlug(slugOrPath)
+        val targetPath = seasonPathOverride?.let { normalizeAniWorldPath(it) } ?: "/anime/$cleanSlug"
         val cacheKey = targetPath
 
         detailCache[cacheKey]?.let { return@withContext it }
 
-        val (_, html) = HttpClient.getHtml(targetPath)
+        val (finalUrl, html) = HttpClient.getHtml(targetPath)
         val doc = Jsoup.parse(html, HttpClient.BASE_URL)
-        val detail = parseAnimeDetail(cleanSlug, targetPath, doc)
+        val effectivePath = finalUrl.removePrefix(HttpClient.BASE_URL).ifBlank { targetPath }
+        val detail = parseAnimeDetail(cleanSlug, effectivePath, doc)
         detailCache[cacheKey] = detail
         detail
     }
 
-    private fun parseAnimeDetail(slug: String, currentPath: String, doc: Document): AnimeDetail {
-        val title = doc.selectFirst(".series-title h1 span")?.text()?.trim()
+    internal fun parseAnimeDetail(slug: String, currentPath: String, doc: Document): AnimeDetail {
+        val title = doc.selectFirst("h1.series-hero__title")?.text()?.trim()
+            ?: doc.selectFirst(".series-title h1 span")?.text()?.trim()
             ?: doc.selectFirst(".series-title h1")?.text()?.trim()
+            ?: doc.selectFirst("h1")?.text()?.trim()
             ?: slug
 
         val descEl = doc.selectFirst("p.seri_des")
-        val description = descEl?.attr("data-full-description")?.takeIf { it.isNotBlank() }
+        val description = doc.selectFirst("[data-desc-body]")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("p.series-desc, .series-description")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: descEl?.attr("data-full-description")?.takeIf { it.isNotBlank() }
             ?: descEl?.text()?.trim().orEmpty()
 
-        val coverImg = doc.selectFirst(".seriesCoverBox img")
-        val rawCover = coverImg?.attr("data-src")?.takeIf { it.isNotBlank() }
-            ?: coverImg?.attr("src").orEmpty()
-        val coverUrl = HttpClient.normalizeImageUrl(rawCover)
+        val coverImg = doc.selectFirst(
+            "img[data-src*=\"/media/images/channel/\"], img[src*=\"/media/images/channel/\"], .seriesCoverBox img"
+        )
+        val coverUrl = extractImageUrl(coverImg)
         if (coverUrl.isNotBlank()) coverCache[slug] = coverUrl
 
+        val backdropImg = doc.selectFirst(
+            "img[data-src*=\"/media/images/backdrop/\"], img[src*=\"/media/images/backdrop/\"]"
+        )
+        val ogImage = doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim().orEmpty()
         val backdropStyle = doc.selectFirst(".seriesBackdrop")?.attr("style").orEmpty()
-        val backdropUrl = Regex("""url\(['"]?([^'")]+)['"]?\)""")
-            .find(backdropStyle)?.groupValues?.getOrNull(1)
-            ?.let { HttpClient.normalizeImageUrl(it) }
-            .orEmpty()
+        val backdropUrl = extractImageUrl(backdropImg)
+            .ifBlank {
+                if (ogImage.contains("/media/images/backdrop/")) HttpClient.normalizeImageUrl(ogImage) else ""
+            }
+            .ifBlank {
+                Regex("""url\(['"]?([^'")]+)['"]?\)""")
+                    .find(backdropStyle)?.groupValues?.getOrNull(1)
+                    ?.let { HttpClient.normalizeImageUrl(it) }
+                    .orEmpty()
+            }
             .ifBlank { coverUrl }
 
-        val startYear = doc.selectFirst("span[itemprop=startDate] a")?.text()?.trim().orEmpty()
-        val endYear = doc.selectFirst("span[itemprop=endDate] a")?.text()?.trim().orEmpty()
-        val years = if (startYear.isNotBlank()) "$startYear – ${endYear.ifBlank { "Heute" }}" else ""
+        val yearLinks = doc.select("p.series-hero__meta a[href^=\"/jahr/\"]").map { it.text().trim() }.filter { it.isNotBlank() }
+        val startYear = yearLinks.firstOrNull()
+            ?: doc.selectFirst("span[itemprop=startDate] a")?.text()?.trim().orEmpty()
+        val endYear = yearLinks.getOrNull(1)
+            ?: doc.selectFirst("span[itemprop=endDate] a")?.text()?.trim().orEmpty()
+        val years = when {
+            startYear.isNotBlank() && endYear.isNotBlank() && startYear != endYear -> "$startYear – $endYear"
+            startYear.isNotBlank() -> startYear
+            else -> ""
+        }
 
-        val fsk = doc.selectFirst(".fsk")?.attr("data-fsk")?.let { "FSK $it" }.orEmpty()
+        val metaText = doc.selectFirst("p.series-hero__meta")?.text().orEmpty()
+        val fsk = Regex("""\bFSK\s*(\d{1,2})\b""").find(metaText)?.groupValues?.getOrNull(1)?.let { "FSK $it" }
+            ?: doc.selectFirst(".fsk")?.attr("data-fsk")?.takeIf { it.isNotBlank() }?.let { "FSK $it" }
+            ?: ""
+
+        val likesText = doc.selectFirst(".series-hero__likes span[aria-hidden=true]")?.text()?.trim().orEmpty()
         val ratingVal = doc.selectFirst("span[itemprop=ratingValue]")?.text()?.trim().orEmpty()
-        val rating = if (ratingVal.isNotBlank()) "$ratingVal / 5" else ""
+        val rating = when {
+            likesText.isNotBlank() -> likesText
+            ratingVal.isNotBlank() -> "$ratingVal / 5"
+            else -> ""
+        }
 
-        val genres = doc.select(".genres ul li a")
+        val v2Genres = doc.select(".series-hero__genres a[href^=\"/genre/\"], .series-hero__meta-genres a[href^=\"/genre/\"]")
             .map { it.text().trim() }
-            .filter { it.isNotBlank() && !it.equals("Ger", true) && !it.equals("GerSub", true) && !it.equals("EngSub", true) }
+            .filter { it.isNotBlank() && !isLanguageTag(it) }
+            .distinct()
+        val genres = v2Genres.ifEmpty {
+            doc.select(".genres ul li a")
+                .map { it.text().trim() }
+                .filter { it.isNotBlank() && !isLanguageTag(it) }
+                .distinct()
+        }
 
-        // Staffeln aus #stream ul:first-of-type
+        // Staffeln: v2 (a[data-season-pill] / a[href*="/staffel-"]) mit Fallback auf v1 (#stream ul)
         val seasons = mutableListOf<SeasonLink>()
-        val seasonUl = doc.select("#stream ul").firstOrNull()
-        seasonUl?.select("li a")?.forEach { a ->
-            val label = a.text().trim()
+        val seenSeasons = HashSet<String>()
+        var activeSeasonLabel: String? = null
+
+        val v2SeasonLinks = doc.select("a[data-season-pill], a[href*=\"/anime/$slug/staffel-\"]")
+        for (a in v2SeasonLinks) {
             val href = a.attr("href").trim()
-            if (label.isNotBlank() && href.isNotBlank()) {
-                seasons.add(
-                    SeasonLink(
-                        label = label,
-                        path = href,
-                        isMovies = label.equals("Filme", ignoreCase = true)
-                    )
+            if (href.isBlank() || href.contains("/episode-")) continue
+            val normalizedHref = normalizeAniWorldPath(href)
+            if (!seenSeasons.add(normalizedHref)) continue
+            val seasonPart = normalizedHref.substringAfterLast("/")
+            val label = a.text().trim().ifBlank {
+                if (seasonPart == "staffel-0") "Filme" else seasonPart.removePrefix("staffel-")
+            }
+            seasons.add(
+                SeasonLink(
+                    label = label,
+                    path = normalizedHref,
+                    isMovies = label.equals("Filme", ignoreCase = true) || seasonPart == "staffel-0"
                 )
+            )
+            if (a.hasClass("is-current") || a.hasClass("active") || a.attr("aria-current") == "page") {
+                activeSeasonLabel = label
             }
         }
 
-        val activeSeasonLabel = seasonUl?.selectFirst("li a.active")?.text()?.trim()
+        if (seasons.isEmpty()) {
+            val seasonUl = doc.select("#stream ul").firstOrNull()
+            seasonUl?.select("li a")?.forEach { a ->
+                val label = a.text().trim()
+                val href = a.attr("href").trim()
+                if (label.isNotBlank() && href.isNotBlank() && seenSeasons.add(href)) {
+                    seasons.add(
+                        SeasonLink(
+                            label = label,
+                            path = href,
+                            isMovies = label.equals("Filme", ignoreCase = true)
+                        )
+                    )
+                    if (a.hasClass("active")) activeSeasonLabel = label
+                }
+            }
+        }
+
+        val resolvedSeasonLabel = activeSeasonLabel
             ?: seasons.firstOrNull { currentPath.endsWith(it.path) }?.label
+            ?: Regex("""staffel-([0-9]+)""").find(currentPath)?.groupValues?.getOrNull(1)
+                ?.let { if (it == "0") "Filme" else it }
             ?: "1"
 
-        // Episoden der ausgewählten Staffel
+        // Episoden der ausgewählten Staffel: v2 (tr.episode-row) mit Fallback auf v1 (table.seasonEpisodesList)
         val episodes = mutableListOf<EpisodeItem>()
-        doc.select("table.seasonEpisodesList tbody tr").forEachIndexed { idx, tr ->
-            val a = tr.selectFirst("td.seasonEpisodeTitle a") ?: return@forEachIndexed
-            val epPath = a.attr("href").trim()
-            if (epPath.isBlank()) return@forEachIndexed
+        val v2Rows = doc.select("tr.episode-row")
+        if (v2Rows.isNotEmpty()) {
+            val seasonNumForFallback = Regex("""staffel-([0-9]+)""").find(currentPath)?.groupValues?.getOrNull(1)
+                ?: if (resolvedSeasonLabel.equals("Filme", ignoreCase = true)) "0" else resolvedSeasonLabel
+            v2Rows.forEachIndexed { idx, row ->
+                val numText = row.selectFirst(".episode-number-cell")?.text()?.trim().orEmpty()
+                val epNum = numText.toIntOrNull() ?: (idx + 1)
 
-            val epNum = tr.selectFirst("meta[itemprop=episodeNumber]")?.attr("content")?.toIntOrNull()
-                ?: tr.attr("data-episode-season-id").toIntOrNull()
-                ?: (idx + 1)
+                val titleDe = row.selectFirst(".episode-title-ger")?.text()?.trim().orEmpty()
+                val titleEn = row.selectFirst(".episode-title-eng")?.text()?.trim().orEmpty()
 
-            val titleDe = a.selectFirst("strong")?.text()?.trim().orEmpty()
-            val titleEn = a.selectFirst("span")?.text()?.trim().orEmpty()
+                val onclick = row.attr("onclick").orEmpty()
+                val epPath = Regex("""['"](/anime/[^'"]+/episode-[0-9]+)['"]""")
+                    .find(onclick)?.groupValues?.getOrNull(1)
+                    ?: row.selectFirst("a[href*=\"/episode-\"]")?.attr("href")?.trim()
+                    ?: "/anime/$slug/staffel-$seasonNumForFallback/episode-$epNum"
 
-            val langs = tr.select("td.editFunctions img")
-                .mapNotNull { img ->
-                    val flagInfo = "${img.attr("title")} ${img.attr("src")}"
-                    LanguageOption.fromImgOrTitle(flagInfo)
-                }
-                .distinct()
-
-            episodes.add(
-                EpisodeItem(
-                    number = epNum,
-                    seasonLabel = activeSeasonLabel,
-                    path = epPath,
-                    titleDe = titleDe,
-                    titleEn = titleEn,
-                    languages = langs
+                val langs = parseV2EpisodeLanguages(row)
+                episodes.add(
+                    EpisodeItem(
+                        number = epNum,
+                        seasonLabel = resolvedSeasonLabel,
+                        path = normalizeAniWorldPath(epPath),
+                        titleDe = titleDe,
+                        titleEn = titleEn,
+                        languages = langs
+                    )
                 )
-            )
+            }
+        } else {
+            doc.select("table.seasonEpisodesList tbody tr").forEachIndexed { idx, tr ->
+                val a = tr.selectFirst("td.seasonEpisodeTitle a") ?: return@forEachIndexed
+                val epPath = a.attr("href").trim()
+                if (epPath.isBlank()) return@forEachIndexed
+
+                val epNum = tr.selectFirst("meta[itemprop=episodeNumber]")?.attr("content")?.toIntOrNull()
+                    ?: tr.attr("data-episode-season-id").toIntOrNull()
+                    ?: (idx + 1)
+
+                val titleDe = a.selectFirst("strong")?.text()?.trim().orEmpty()
+                val titleEn = a.selectFirst("span")?.text()?.trim().orEmpty()
+
+                val langs = tr.select("td.editFunctions img")
+                    .mapNotNull { img ->
+                        val flagInfo = "${img.attr("title")} ${img.attr("src")}"
+                        LanguageOption.fromImgOrTitle(flagInfo)
+                    }
+                    .distinct()
+
+                episodes.add(
+                    EpisodeItem(
+                        number = epNum,
+                        seasonLabel = resolvedSeasonLabel,
+                        path = epPath,
+                        titleDe = titleDe,
+                        titleEn = titleEn,
+                        languages = langs
+                    )
+                )
+            }
         }
 
         return AnimeDetail(
@@ -395,37 +578,108 @@ object AniWorldScraper {
         )
     }
 
+    private fun isLanguageTag(text: String): Boolean =
+        text.equals("Ger", true) || text.equals("GerSub", true) || text.equals("EngSub", true)
+
+    private fun parseV2EpisodeLanguages(row: Element): List<LanguageOption> {
+        val langs = mutableListOf<LanguageOption>()
+        for (chip in row.select(".episode-language-cell .lang-chip")) {
+            val isDub = chip.hasClass("lang-chip--dub") ||
+                chip.selectFirst(".lang-chip__txt")?.text()?.equals("DUB", ignoreCase = true) == true
+            val svg = chip.selectFirst("svg")
+            val flagRef = svg?.selectFirst("use")?.attr("href").orEmpty().lowercase()
+            val flagTitle = svg?.attr("title").orEmpty().lowercase()
+            val isGerman = flagRef.contains("german") || flagTitle.contains("deutsch")
+            val isEnglish = flagRef.contains("english") || flagTitle.contains("englisch")
+
+            val option = when {
+                isGerman && isDub -> LanguageOption.GER_DUB
+                isGerman -> LanguageOption.GER_SUB
+                isEnglish -> LanguageOption.ENG_SUB
+                else -> null
+            }
+            if (option != null && option !in langs) {
+                langs.add(option)
+            }
+        }
+        return langs
+    }
+
     /**
      * Lädt alle verfügbaren Video-Hoster und Sprachversionen für eine konkrete Episode.
      */
     suspend fun fetchEpisodeHosters(episodePath: String): List<HosterLink> = withContext(Dispatchers.IO) {
-        val (_, html) = HttpClient.getHtml(episodePath)
-        val doc = Jsoup.parse(html, HttpClient.BASE_URL)
+        val normalizedPath = normalizeAniWorldPath(episodePath)
+        val (_, html) = HttpClient.getHtml(normalizedPath)
+        parseEpisodeHosters(Jsoup.parse(html, HttpClient.BASE_URL))
+    }
+
+    internal fun parseEpisodeHosters(doc: Document): List<HosterLink> {
         val hosters = mutableListOf<HosterLink>()
 
-        for (li in doc.select("ul.row li[data-lang-key]")) {
-            val langKey = li.attr("data-lang-key").toIntOrNull() ?: continue
-            val language = LanguageOption.fromKey(langKey) ?: continue
-            val redirect = li.attr("data-link-target").trim()
-                .ifBlank { li.selectFirst("a.watchEpisode")?.attr("href")?.trim().orEmpty() }
+        // 1. Neues v2-Layout: button.link-box[data-play-url]
+        val v2Buttons = doc.select("button.link-box[data-play-url], [data-play-url][data-provider-name]")
+        val seenKeys = HashSet<String>()
+        for (btn in v2Buttons) {
+            val redirect = btn.attr("data-play-url").trim()
             if (redirect.isBlank()) continue
 
-            val hosterName = li.selectFirst("h4")?.text()?.trim().orEmpty().ifBlank { "Stream" }
+            val language = parseV2HosterLanguage(btn) ?: continue
+            val hosterName = btn.attr("data-provider-name").trim()
+                .ifBlank { btn.selectFirst(".hb-item__text")?.text()?.trim().orEmpty() }
+                .ifBlank { "Stream" }
+
+            val dedupeKey = "${language.langKey}|$hosterName|$redirect"
+            if (!seenKeys.add(dedupeKey)) continue
+
             hosters.add(
                 HosterLink(
                     hosterName = hosterName,
-                    langKey = langKey,
+                    langKey = language.langKey,
                     language = language,
                     redirectPath = redirect
                 )
             )
         }
 
+        // 2. Fallback für älteres Layout (ul.row li[data-lang-key])
+        if (hosters.isEmpty()) {
+            for (li in doc.select("ul.row li[data-lang-key]")) {
+                val langKey = li.attr("data-lang-key").toIntOrNull() ?: continue
+                val language = LanguageOption.fromKey(langKey) ?: continue
+                val redirect = li.attr("data-link-target").trim()
+                    .ifBlank { li.selectFirst("a.watchEpisode")?.attr("href")?.trim().orEmpty() }
+                if (redirect.isBlank()) continue
+
+                val hosterName = li.selectFirst("h4")?.text()?.trim().orEmpty().ifBlank { "Stream" }
+                hosters.add(
+                    HosterLink(
+                        hosterName = hosterName,
+                        langKey = langKey,
+                        language = language,
+                        redirectPath = redirect
+                    )
+                )
+            }
+        }
+
         // Bevorzugte Reihenfolge der Hoster: VOE -> Vidmoly -> Filemoon -> Doodstream -> Rest
-        hosters.sortedWith(
+        return hosters.sortedWith(
             compareBy<HosterLink> { hosterPriority(it.hosterName) }
                 .thenBy { it.langKey }
         )
+    }
+
+    private fun parseV2HosterLanguage(btn: Element): LanguageOption? {
+        btn.attr("data-language-id").toIntOrNull()?.let { id ->
+            LanguageOption.fromKey(id)?.let { return it }
+        }
+        return when (btn.attr("data-track-key").trim().lowercase()) {
+            "de" -> LanguageOption.GER_DUB
+            "ja+de", "jp+de" -> LanguageOption.GER_SUB
+            "ja+en", "jp+en", "en" -> LanguageOption.ENG_SUB
+            else -> null
+        }
     }
 
     private fun hosterPriority(name: String): Int {

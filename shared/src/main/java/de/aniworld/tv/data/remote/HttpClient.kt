@@ -145,8 +145,11 @@ object HttpClient {
     fun normalizeImageUrl(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         val trimmed = raw.trim()
-        // Hochauflösendes Cover bevorzugen, falls 150x225 im Pfad steht
-        val upgraded = trimmed.replace("_150x225.", "_220x330.")
+        if (trimmed.startsWith("data:", ignoreCase = true)) return ""
+        // Hochauflösendes Cover bevorzugen (v1: 150x225 -> 220x330, v2: thumb -> mobile)
+        val upgraded = trimmed
+            .replace("_150x225.", "_220x330.")
+            .replace("/media/images/channel/thumb/", "/media/images/channel/mobile/")
         return when {
             upgraded.startsWith("http") -> upgraded
             upgraded.startsWith("//") -> "https:$upgraded"

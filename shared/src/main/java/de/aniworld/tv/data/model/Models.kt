@@ -72,7 +72,9 @@ data class AnimeCard(
             else -> {
                 slug
                     .removePrefix("https://aniworld.to")
+                    .removePrefix("http://aniworld.to")
                     .removePrefix("/anime/stream/")
+                    .removePrefix("/anime/")
                     .substringBefore("/")
                     .trim()
             }
@@ -84,7 +86,7 @@ data class AnimeCard(
             isHdFilme -> cleanSlug
             isSto -> "/serie/${SerienStreamRef.bareSlug(slug)}"
             isKissAsian -> "/series/${KissAsianRef.bareSlug(slug)}/"
-            else -> "/anime/stream/$cleanSlug"
+            else -> "/anime/$cleanSlug"
         }
 }
 
