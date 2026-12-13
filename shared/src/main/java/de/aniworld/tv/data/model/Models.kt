@@ -216,6 +216,28 @@ data class WatchProgressEntry(
 ) : Serializable {
     val progressFraction: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+    /** Bis in den Abspann geschaut: gilt als fertig (ein erneuter Start beginnt von vorn). */
+    val isFinished: Boolean
+        get() = durationMs > 0 && positionMs.toFloat() / durationMs >= 0.93f
+
+    /** Nächste Folge, die noch nicht begonnen wurde (nach einer zu Ende geschauten Folge). */
+    val isUpNext: Boolean
+        get() = durationMs <= 0L && positionMs <= 0L
+
+    /** Kurzangabe der Folge: "S1 E3", "Film" (Einzelfilm) oder "Film 2" (AniWorld-Staffel "Filme"). */
+    val episodeLabel: String
+        get() = when {
+            seasonLabel.equals("Film", ignoreCase = true) -> "Film"
+            seasonLabel.equals("Filme", ignoreCase = true) -> "Film $episodeNumber"
+            else -> "S$seasonLabel E$episodeNumber"
+        }
+
+    /** Anime von AniWorld (nicht Film, Serie oder Drama aus einer anderen Quelle)? */
+    fun isAniWorldTitle(): Boolean {
+        val card = AnimeCard(slug = animeSlug, title = "", coverUrl = "")
+        return !card.isFilmpalast && !card.isHdFilme && !card.isSto && !card.isKissAsian
+    }
 }
 
 enum class SearchScope(

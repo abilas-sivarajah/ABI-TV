@@ -7,7 +7,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +24,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,16 +33,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
@@ -54,6 +63,7 @@ import de.aniworld.tv.ui.theme.FocusBorder
 import de.aniworld.tv.ui.theme.TextMuted
 import de.aniworld.tv.ui.theme.TextPrimary
 import de.aniworld.tv.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
 
 /**
  * TV-optimierte Anime-Posterkarte mit 10-Foot-D-Pad-Fokus-Vergrößerung,
@@ -89,7 +99,8 @@ fun TvAnimeCard(
                 if (state.isFocused) onFocused?.invoke()
             }
             .clip(RoundedCornerShape(12.dp))
-            .focusable()
+            // clickable ist selbst fokussierbar; ein zusätzliches focusable() davor erzeugte einen zweiten
+            // Fokus-Knoten, auf dem OK nichts auslöst (z. B. wenn der Fokus dorthin zurückkehrt)
             .clickable { onClick() }
     ) {
         Box(
@@ -200,6 +211,9 @@ fun TvContinueWatchingCard(
     modifier: Modifier = Modifier
 ) {
     var isFocused by remember { mutableStateOf(false) }
+    // OK lange gehalten: Optionen (Details, aus "Weiterschauen" entfernen) statt Abspielen
+    var longPressed by remember { mutableStateOf(false) }
+    var showOptions by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
         targetValue = if (isFocused) 1.05f else 1.0f,
         animationSpec = tween(160),
@@ -219,7 +233,31 @@ fun TvContinueWatchingCard(
                 color = if (isFocused) FocusBorder else Color.White.copy(alpha = 0.08f),
                 shape = RoundedCornerShape(12.dp)
             )
-            .focusable()
+            .onPreviewKeyEvent { event ->
+                val center = event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter
+                if (!center) return@onPreviewKeyEvent false
+                when {
+                    event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0 -> {
+                        longPressed = false
+                        false
+                    }
+                    event.type == KeyEventType.KeyDown -> {
+                        if (!longPressed) {
+                            longPressed = true
+                            showOptions = true
+                        }
+                        true
+                    }
+                    // Das Loslassen nach dem langen Drücken startet nicht noch die Folge
+                    event.type == KeyEventType.KeyUp && longPressed -> {
+                        longPressed = false
+                        true
+                    }
+                    else -> false
+                }
+            }
+            // clickable ist selbst fokussierbar; ein zusätzliches focusable() davor erzeugte einen zweiten
+            // Fokus-Knoten, auf dem OK nichts auslöst
             .clickable { onClick() }
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -281,8 +319,9 @@ fun TvContinueWatchingCard(
                     LanguageBadge(lang)
                 }
                 val minsLeft = ((entry.durationMs - entry.positionMs).coerceAtLeast(0L) / 60000L)
-                if (entry.durationMs > 0) {
-                    Text(
+                when {
+                    entry.isUpNext -> Text(text = "Nächste Folge", color = AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    entry.durationMs > 0 -> Text(
                         text = if (minsLeft > 0) "noch $minsLeft Min." else "Fast fertig",
                         color = TextMuted,
                         fontSize = 10.sp
@@ -293,7 +332,8 @@ fun TvContinueWatchingCard(
             Spacer(modifier = Modifier.height(6.dp))
 
             LinearProgressIndicator(
-                progress = { entry.progressFraction.coerceIn(0.05f, 1f) },
+                // Noch nicht begonnene nächste Folge: leerer Balken statt eines Stücks Fortschritt
+                progress = { if (entry.isUpNext) 0f else entry.progressFraction.coerceIn(0.05f, 1f) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
@@ -302,6 +342,76 @@ fun TvContinueWatchingCard(
                 trackColor = Color.White.copy(alpha = 0.15f)
             )
         }
+    }
+
+    if (showOptions) {
+        ContinueWatchingOptionsDialog(
+            entry = entry,
+            onResume = {
+                showOptions = false
+                onClick()
+            },
+            onDetails = {
+                showOptions = false
+                onDetailClick()
+            },
+            onRemove = {
+                showOptions = false
+                LocalStorage.removeFromContinueWatching(entry.animeSlug)
+            },
+            onDismiss = { showOptions = false }
+        )
+    }
+}
+
+/** Optionen zu einem Titel in "Weiterschauen" (OK lange gedrückt): Weiterschauen, Details, Entfernen. */
+@Composable
+private fun ContinueWatchingOptionsDialog(
+    entry: WatchProgressEntry,
+    onResume: () -> Unit,
+    onDetails: () -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val firstFocus = remember { FocusRequester() }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .width(440.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(BgElevated)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = entry.animeTitle,
+                color = TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            TvFocusableButton(
+                text = if (entry.isUpNext) "▶  Nächste Folge abspielen" else "▶  Weiterschauen",
+                isPrimary = true,
+                modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+                onClick = onResume
+            )
+            TvFocusableButton(
+                text = "ⓘ  Details & alle Folgen",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onDetails
+            )
+            TvFocusableButton(
+                text = "✕  Aus „Weiterschauen“ entfernen",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onRemove
+            )
+        }
+    }
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { firstFocus.requestFocus() }
     }
 }
 

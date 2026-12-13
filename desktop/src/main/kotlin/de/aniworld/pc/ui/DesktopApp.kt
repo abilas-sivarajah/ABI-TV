@@ -90,7 +90,9 @@ fun DesktopApp(chromium: ChromiumStreamExtractor) {
                 coverUrl = cmd.coverUrl,
                 episode = ep,
                 seasonEpisodes = listOf(ep),
-                preferredLangKey = cmd.preferredLangKey
+                preferredLangKey = cmd.preferredLangKey,
+                // Dort weitermachen, wo man auf dem Handy war
+                startPositionMs = cmd.positionMs
             )
         }
         PcCastManager.onLiveCommand = { name, url, logo, headers ->

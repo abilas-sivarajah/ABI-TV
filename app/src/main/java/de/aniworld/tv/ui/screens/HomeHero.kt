@@ -216,7 +216,7 @@ internal fun StartTabContent(
                 Column {
                     SectionHeader(
                         title = "▶️ Weiterschauen",
-                        subtitle = "${continueWatching.size} Titel im Verlauf"
+                        subtitle = "${continueWatching.size} Titel · OK lange drücken für Optionen"
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 36.dp, vertical = 8.dp),

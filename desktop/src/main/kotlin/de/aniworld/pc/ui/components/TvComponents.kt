@@ -13,7 +13,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.ContextMenuArea
+import androidx.compose.foundation.ContextMenuItem
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +42,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -49,6 +57,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.aniworld.pc.ui.compat.AsyncImage
+import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
@@ -103,7 +112,7 @@ fun TvAnimeCard(
                 if (state.isFocused) onFocused?.invoke()
             }
             .clip(RoundedCornerShape(12.dp))
-            .focusable()
+            // clickable ist selbst fokussierbar; focusable() davor ergab einen zweiten Fokus-Knoten ohne Enter-Aktion
             .clickable { onClick() }
     ) {
         Box(
@@ -205,6 +214,8 @@ fun TvAnimeCard(
 
 /**
  * Breite Weiterschauen-Karte mit Staffel-/Folgenanzeige und Fortschrittsbalken.
+ * Rechtsklick (oder die Knöpfe beim Darüberfahren) öffnet Details oder entfernt den Titel aus
+ * "Weiterschauen"; mit der Tastatur entfernt Entf den gewählten Titel.
  */
 @Composable
 fun TvContinueWatchingCard(
@@ -212,6 +223,28 @@ fun TvContinueWatchingCard(
     onClick: () -> Unit,
     onDetailClick: () -> Unit,
     modifier: Modifier = Modifier
+) {
+    val remove = { LocalStorage.removeFromContinueWatching(entry.animeSlug) }
+    ContextMenuArea(
+        items = {
+            listOf(
+                ContextMenuItem(if (entry.isUpNext) "Nächste Folge abspielen" else "Weiterschauen", onClick),
+                ContextMenuItem("Details & alle Folgen", onDetailClick),
+                ContextMenuItem("Aus „Weiterschauen“ entfernen", remove)
+            )
+        }
+    ) {
+        ContinueWatchingCardContent(entry, onClick, onDetailClick, remove, modifier)
+    }
+}
+
+@Composable
+private fun ContinueWatchingCardContent(
+    entry: WatchProgressEntry,
+    onClick: () -> Unit,
+    onDetailClick: () -> Unit,
+    onRemove: () -> Unit,
+    modifier: Modifier
 ) {
     var hasFocus by remember { mutableStateOf(false) }
     // Am PC hebt auch die Maus Karten und Buttons hervor (auf dem TV nur der Fokus)
@@ -224,14 +257,21 @@ fun TvContinueWatchingCard(
         label = "continueScale"
     )
 
+    Box(modifier = modifier.scale(scale).hoverable(hoverSource)) {
     Row(
-        modifier = modifier
+        modifier = Modifier
             .width(300.dp)
             .height(110.dp)
-            .scale(scale)
-            .hoverable(hoverSource)
             .pointerHoverIcon(PointerIcon.Hand)
             .onFocusChanged { hasFocus = it.isFocused }
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Delete) {
+                    onRemove()
+                    true
+                } else {
+                    false
+                }
+            }
             .clip(RoundedCornerShape(12.dp))
             .background(if (isFocused) BgElevated else BgSurface)
             .border(
@@ -239,7 +279,6 @@ fun TvContinueWatchingCard(
                 color = if (isFocused) FocusBorder else Color.White.copy(alpha = 0.08f),
                 shape = RoundedCornerShape(12.dp)
             )
-            .focusable()
             .clickable { onClick() }
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -276,15 +315,10 @@ fun TvContinueWatchingCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            val seasonPrefix = if (entry.seasonLabel.equals("Filme", true)) {
-                "Film ${entry.episodeNumber}"
-            } else {
-                "S${entry.seasonLabel} • E${entry.episodeNumber}"
-            }
-
+            // Nach einer fertig geschauten Folge steht hier schon die nächste (noch nicht begonnen)
             Text(
-                text = "$seasonPrefix: ${entry.episodeTitle}",
-                color = TextSecondary,
+                text = if (entry.isUpNext) "Als Nächstes: ${entry.episodeLabel}: ${entry.episodeTitle}" else "${entry.episodeLabel}: ${entry.episodeTitle}",
+                color = if (entry.isUpNext) AccentCyan else TextSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -313,7 +347,7 @@ fun TvContinueWatchingCard(
             Spacer(modifier = Modifier.height(6.dp))
 
             LinearProgressIndicator(
-                progress = { entry.progressFraction.coerceIn(0.05f, 1f) },
+                progress = { if (entry.isUpNext) 0f else entry.progressFraction.coerceIn(0.05f, 1f) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
@@ -322,6 +356,35 @@ fun TvContinueWatchingCard(
                 trackColor = Color.White.copy(alpha = 0.15f)
             )
         }
+    }
+
+    // Kleine Knöpfe beim Darüberfahren mit der Maus (nur Maus, keine zusätzlichen Tab-Stopps)
+    if (isHovered) {
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            CardCornerButton(symbol = "ⓘ", onClick = onDetailClick)
+            CardCornerButton(symbol = "✕", onClick = onRemove)
+        }
+    }
+    }
+}
+
+@Composable
+private fun CardCornerButton(symbol: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Black.copy(alpha = 0.65f))
+            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+            .pointerInput(onClick) { detectTapGestures { onClick() } },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text = symbol, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
     }
 }
 

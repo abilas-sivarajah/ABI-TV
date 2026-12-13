@@ -88,6 +88,8 @@ fun MobileDetailScreen(
     var selectedSeasonPath by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    // Hochzählen lädt neu (z. B. "Erneut versuchen" nach einem Netzwerkfehler)
+    var reloadKey by remember { mutableStateOf(0) }
 
     val scope = rememberCoroutineScope()
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
@@ -99,7 +101,7 @@ fun MobileDetailScreen(
     // Die Sprache wird im Player gewählt und gemerkt; nach der Rückkehr gilt die neue
     val selectedLanguage = remember(progressList) { LocalStorage.preferredLanguage }
 
-    LaunchedEffect(animeSlug, selectedSeasonPath) {
+    LaunchedEffect(animeSlug, selectedSeasonPath, reloadKey) {
         isLoading = true
         errorMsg = null
         runCatching {
@@ -143,8 +145,27 @@ fun MobileDetailScreen(
         }
 
         if (currentDetail == null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(text = errorMsg ?: "Fehler beim Laden", color = TextPrimary)
+            // Vorher nur ein Text ohne Ausweg: jetzt mit Zurück und Erneut versuchen
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(text = "Details konnten nicht geladen werden", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = errorMsg ?: "Fehler beim Laden", color = TextSecondary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = onBack) { Text("Zurück") }
+                        Button(
+                            onClick = { reloadKey++ },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF050811))
+                        ) { Text("Erneut versuchen") }
+                    }
+                }
             }
             return@Box
         }
@@ -403,6 +424,40 @@ fun MobileDetailScreen(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
+                    // Staffelwechsel lädt im Hintergrund: vorher ohne jede Rückmeldung
+                    if (isLoading) {
+                        CircularProgressIndicator(color = AccentCyan, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    }
+                }
+                val seasonError = errorMsg
+                if (seasonError != null && !isLoading) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BgElevated)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Staffel konnte nicht geladen werden",
+                            color = TextSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "Erneut versuchen",
+                            color = AccentCyan,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { reloadKey++ }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
             }

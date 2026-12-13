@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import de.aniworld.tv.data.model.AniWorldPaths
 import de.aniworld.tv.data.model.AnimeCard
+import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.tv.platform.KeyValueStore
@@ -187,19 +188,50 @@ object LocalStorage {
 
     // ------------------- Weiterschauen & Episoden-Fortschritt -------------------
 
-    fun saveWatchProgress(rawEntry: WatchProgressEntry) {
+    /**
+     * Fortschritt sichern. Ist die Folge praktisch zu Ende (Abspann), zeigt "Weiterschauen" ab jetzt
+     * [nextEpisode] von vorn – sonst startete ein Klick die eben gesehene Folge noch einmal. Ein zu Ende
+     * geschauter Film ohne Fortsetzung fällt aus "Weiterschauen" heraus.
+     */
+    fun saveWatchProgress(rawEntry: WatchProgressEntry, nextEpisode: EpisodeItem? = null) {
         val entry = rawEntry.withNormalizedPath()
+        if (entry.isFinished) {
+            markEpisodeWatched(entry.episodePath)
+            when {
+                nextEpisode != null -> {
+                    storeProgress(
+                        entry.copy(
+                            seasonLabel = nextEpisode.seasonLabel,
+                            episodeNumber = nextEpisode.number,
+                            episodeTitle = nextEpisode.displayTitle,
+                            episodePath = AniWorldPaths.normalize(nextEpisode.path),
+                            positionMs = 0L,
+                            durationMs = 0L
+                        )
+                    )
+                    return
+                }
+                entry.seasonLabel.equals("Film", ignoreCase = true) -> {
+                    removeFromContinueWatching(entry.animeSlug)
+                    return
+                }
+            }
+        }
+        storeProgress(entry)
+
+        // Ab 85 % Fortschritt Folge automatisch als gesehen markieren
+        if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.85f) {
+            markEpisodeWatched(entry.episodePath)
+        }
+    }
+
+    private fun storeProgress(entry: WatchProgressEntry) {
         val current = _progressFlow.value.toMutableList()
         current.removeAll { it.animeSlug == entry.animeSlug }
         current.add(0, entry)
         val trimmed = current.take(40)
         prefs.putString(KEY_PROGRESS, gson.toJson(trimmed))
         _progressFlow.value = trimmed
-
-        // Ab 85 % Fortschritt Folge automatisch als gesehen markieren
-        if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.85f) {
-            markEpisodeWatched(entry.episodePath)
-        }
     }
 
     fun getProgressForAnime(slug: String): WatchProgressEntry? {
@@ -210,10 +242,8 @@ object LocalStorage {
     fun getSavedPositionForEpisode(episodePath: String): Long {
         val key = AniWorldPaths.normalize(episodePath)
         val entry = _progressFlow.value.firstOrNull { it.episodePath == key } ?: return 0L
-        // Wenn bereits zu > 93 % beendet, wieder von vorne starten
-        if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.93f) {
-            return 0L
-        }
+        // Wenn bereits zu Ende geschaut, wieder von vorne starten
+        if (entry.isFinished) return 0L
         return entry.positionMs
     }
 

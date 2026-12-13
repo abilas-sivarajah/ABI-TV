@@ -293,7 +293,8 @@ fun HomeScreen(
                 MainNavTab.HOME -> AnimeTabContent(
                     uiState = uiState,
                     sections = sections,
-                    continueWatching = progressList,
+                    // Im Anime-Reiter nur Animes (Filme und Serien stehen auf der Startseite)
+                    continueWatching = progressList.filter { it.isAniWorldTitle() },
                     watchlist = watchlist,
                     isLoading = isLoading,
                     errorMessage = errorMessage,
@@ -652,7 +653,7 @@ private fun HomeTabContent(
                 Column {
                     SectionHeader(
                         title = "▶️ Weiterschauen",
-                        subtitle = "${continueWatching.size} Animes im Verlauf"
+                        subtitle = "${continueWatching.size} Animes · OK lange drücken für Optionen"
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 36.dp, vertical = 8.dp),
@@ -1832,7 +1833,7 @@ private fun WatchlistTabContent(
         if (continueWatching.isNotEmpty()) {
             item(key = "wl_continue") {
                 Column {
-                    SectionHeader(title = "▶️ Weiterschauen", subtitle = "${continueWatching.size} Titel")
+                    SectionHeader(title = "▶️ Weiterschauen", subtitle = "${continueWatching.size} Titel · OK lange drücken für Optionen")
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 36.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp)

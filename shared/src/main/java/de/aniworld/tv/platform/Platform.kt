@@ -125,12 +125,16 @@ object BrowserStreamHooks {
         })();
     """.trimIndent()
 
+    // Werbe-Videos erkennt man an "ad"/"ads" als eigenem Teil der Adresse ("/ads/clip.mp4", "ad-123.mp4").
+    // Ein bloßes "ad" irgendwo im Text traf auch echte Streams (download, upload, dropload, cdn-head …).
+    private val AD_PART = Regex("""(^|[/._=?&-])(ads?|advert\w*|adserver|preroll)([/._=?&-]|$)""")
+
     fun isMediaStreamUrl(url: String): Boolean {
         val lower = url.lowercase()
         if (lower.contains("slides") || lower.contains("preview") || lower.contains("thumb")) return false
         return lower.contains(".m3u8") ||
             lower.contains("/hls2/") ||
-            (lower.contains(".mp4") && !lower.contains("ad"))
+            (lower.contains(".mp4") && !AD_PART.containsMatchIn(lower))
     }
 
     fun isBlockedAdOrAsset(url: String): Boolean {

@@ -1517,7 +1517,9 @@ class MobilePlayerActivity : ComponentActivity() {
                 positionMs = pos,
                 durationMs = dur,
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            // Fertig geschaute Folge: "Weiterschauen" zeigt dann direkt die nächste Folge
+            nextEpisode = findNextEpisode()
         )
     }
 

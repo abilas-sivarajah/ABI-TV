@@ -116,7 +116,11 @@ internal fun MobileWatchlistTab(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(continueWatching, key = { it.animeSlug }) { entry ->
-                            MobileContinueCard(entry = entry, onClick = { onResumeWatch(entry) })
+                            MobileContinueCard(
+                                entry = entry,
+                                onClick = { onResumeWatch(entry) },
+                                onShowInfo = { onShowTitle(AnimeCard(slug = entry.animeSlug, title = entry.animeTitle, coverUrl = entry.coverUrl)) }
+                            )
                         }
                     }
                 }

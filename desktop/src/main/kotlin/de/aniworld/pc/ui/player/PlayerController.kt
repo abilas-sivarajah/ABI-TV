@@ -46,7 +46,9 @@ sealed interface PlayRequest {
         val coverUrl: String,
         val episode: EpisodeItem,
         val seasonEpisodes: List<EpisodeItem>,
-        val preferredLangKey: Int
+        val preferredLangKey: Int,
+        /** Stelle, an der begonnen wird (z. B. wo man auf dem Handy war); 0 = gespeicherte Stelle. */
+        val startPositionMs: Long = 0L
     ) : PlayRequest
 
     data class Live(
@@ -115,6 +117,8 @@ class PlayerController(private val scope: CoroutineScope) {
     private var resolveJob: Job? = null
     private var startWatchdog: Job? = null
     private var pendingSeekMs = 0L
+    /** Vorgegebene Startstelle der nächsten Folge (vom Handy); gilt bis zum ersten Bild, auch für Ersatz-Hoster. */
+    private var pendingStartMs = 0L
 
     /** Fläche, in die VLC das Bild zeichnet (wird per SwingPanel eingebettet). */
     val videoCanvas = Canvas().apply {
@@ -200,13 +204,18 @@ class PlayerController(private val scope: CoroutineScope) {
             }
 
             is PlayRequest.Episode -> {
+                // Erst den Fortschritt des bisherigen Titels sichern – danach gehören Titel, Cover und
+                // Folgenliste schon zum neuen und die alte Folge landete unter falschem Namen in "Weiterschauen"
+                persistCurrentProgress()
+                currentPositionMs = 0L
+                durationMs = 0L
                 isDirectVod = false
                 animeSlug = request.animeSlug
                 animeTitle = request.animeTitle
                 coverUrl = request.coverUrl
                 selectedLangKey = request.preferredLangKey
                 seasonEpisodes = request.seasonEpisodes
-                loadEpisodeAndPlay(request.episode)
+                loadEpisodeAndPlay(request.episode, startAtMs = request.startPositionMs)
                 loadSeasonsIfNeeded()
             }
         }
@@ -485,11 +494,12 @@ class PlayerController(private val scope: CoroutineScope) {
 
     // ------------------- Hoster & Wiedergabe -------------------
 
-    fun loadEpisodeAndPlay(episode: EpisodeItem) {
+    fun loadEpisodeAndPlay(episode: EpisodeItem, startAtMs: Long = 0L) {
         resolveJob?.cancel()
         startWatchdog?.cancel()
         isStarting = false
         persistCurrentProgress()
+        pendingStartMs = startAtMs
         isLiveStream = false
         directStreamUrl = null
         currentPositionMs = 0L
@@ -616,6 +626,7 @@ class PlayerController(private val scope: CoroutineScope) {
         AppLog.i(TAG, "Starte VLC url=${LiveTvRepository.maskCredentials(stream.streamUrl)}, headers=${stream.headers}")
         pendingSeekMs = when {
             isLiveStream -> 0L
+            pendingStartMs > 5_000L -> pendingStartMs
             currentPositionMs > 5_000L -> currentPositionMs
             else -> LocalStorage.getSavedPositionForEpisode(episode.path)
         }
@@ -654,6 +665,7 @@ class PlayerController(private val scope: CoroutineScope) {
         if (!isStarting) return
         isStarting = false
         startWatchdog?.cancel()
+        pendingStartMs = 0L
         activeHoster?.let { recentlyFailed.remove(it.redirectPath) }
     }
 
@@ -689,9 +701,16 @@ class PlayerController(private val scope: CoroutineScope) {
             return
         }
         LocalStorage.markEpisodeWatched(ep.path)
-        findNextEpisode()?.let { next ->
-            currentPositionMs = 0L
-            loadEpisodeAndPlay(next)
+        val next = findNextEpisode()
+        when {
+            next != null -> {
+                persistCurrentProgress()
+                currentPositionMs = 0L
+                loadEpisodeAndPlay(next)
+            }
+            // Letzte Folge der Staffel: wie auf TV und Handy mit der nächsten Staffel weitermachen
+            findNextSeason() != null -> playNextSeason()
+            else -> persistCurrentProgress()
         }
     }
 
@@ -775,7 +794,9 @@ class PlayerController(private val scope: CoroutineScope) {
                 positionMs = pos,
                 durationMs = dur,
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            // Fertig geschaute Folge: "Weiterschauen" zeigt dann direkt die nächste Folge
+            nextEpisode = findNextEpisode()
         )
     }
 

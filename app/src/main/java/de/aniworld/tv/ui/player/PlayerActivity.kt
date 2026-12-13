@@ -190,6 +190,8 @@ class PlayerActivity : ComponentActivity() {
     private var lastInteractionTime by mutableLongStateOf(System.currentTimeMillis())
     private var resolveJob: Job? = null
     private var releasedInBackground = false
+    /** Stelle, an der die nächste gestartete Folge beginnen soll (vom Handy übergeben); 0 = gespeicherte Stelle. */
+    private var pendingStartMs = 0L
 
     /** Seitenleiste rechts (Folgen, Sprache) oder null. */
     private var sidePanel by mutableStateOf<PlayerPanel?>(null)
@@ -251,12 +253,16 @@ class PlayerActivity : ComponentActivity() {
                 titleEn = "",
                 languages = listOfNotNull(LanguageOption.fromKey(cmd.preferredLangKey))
             )
+            // Fortschritt des laufenden Titels noch mit dessen eigenem Namen und Bild sichern; danach
+            // nichts Altes mehr unter dem neuen Titel speichern
+            stopCurrentContent()
             animeSlug = cmd.animeSlug
             animeTitle = cmd.animeTitle
             coverUrl = cmd.coverUrl
             selectedLangKey = cmd.preferredLangKey
             seasonEpisodes = arrayListOf(ep)
-            loadEpisodeAndPlay(ep)
+            // Dort weiter, wo man auf dem Handy war
+            loadEpisodeAndPlay(ep, startAtMs = cmd.positionMs)
         }
 
         setContent {
@@ -278,25 +284,28 @@ class PlayerActivity : ComponentActivity() {
         val directUrl = intent.getStringExtra(EXTRA_DIRECT_STREAM_URL)
         @Suppress("UNCHECKED_CAST")
         val headers = intent.getSerializableExtra(EXTRA_STREAM_HEADERS) as? HashMap<String, String>
+        val ep = IntentCompat.getSerializableExtra(intent, EXTRA_EPISODE, EpisodeItem::class.java)
+        val startsLive = live && !directUrl.isNullOrBlank()
+
+        // Läuft gerade eine Folge (z. B. per Handy umgeschaltet), deren Fortschritt sichern, bevor Name und
+        // Bild des neuen Inhalts gesetzt werden – sonst trug "Weiterschauen" danach z. B. den Sendernamen
+        if (startsLive || ep != null) stopCurrentContent()
 
         val newSlug = intent.getStringExtra(EXTRA_ANIME_SLUG).orEmpty()
         val newTitle = intent.getStringExtra(EXTRA_ANIME_TITLE).orEmpty()
         val newCover = intent.getStringExtra(EXTRA_COVER_URL).orEmpty()
-        val newLangKey = intent.getIntExtra(
-            EXTRA_PREFERRED_LANG_KEY,
-            LocalStorage.preferredLanguage.langKey
-        )
 
         if (newSlug.isNotBlank()) animeSlug = newSlug
         if (newTitle.isNotBlank()) animeTitle = newTitle
         if (newCover.isNotBlank()) coverUrl = newCover
-        selectedLangKey = newLangKey
+        // Das reine "Nach vorn holen" (ohne Angaben) darf die eben vom Handy gewählte Sprache nicht überschreiben
+        if (intent.hasExtra(EXTRA_PREFERRED_LANG_KEY)) {
+            selectedLangKey = intent.getIntExtra(EXTRA_PREFERRED_LANG_KEY, LocalStorage.preferredLanguage.langKey)
+        }
 
-        if (live && !directUrl.isNullOrBlank()) {
+        if (startsLive) {
             channelFolderId = intent.getStringExtra(EXTRA_FOLDER_ID)
             channelMenuNode = null
-            // Läuft gerade eine Folge (z. B. per Handy umgeschaltet), deren Fortschritt vorher sichern
-            persistCurrentProgress()
             resolveJob?.cancel()
             isDirectVod = LiveTvTree.isVod(directUrl)
             isLiveStream = !isDirectVod
@@ -326,7 +335,6 @@ class PlayerActivity : ComponentActivity() {
             return
         }
 
-        val ep = IntentCompat.getSerializableExtra(intent, EXTRA_EPISODE, EpisodeItem::class.java)
         @Suppress("UNCHECKED_CAST")
         val eps = IntentCompat.getSerializableExtra(
             intent,
@@ -1350,9 +1358,10 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun loadEpisodeAndPlay(episode: EpisodeItem) {
+    private fun loadEpisodeAndPlay(episode: EpisodeItem, startAtMs: Long = 0L) {
         resolveJob?.cancel()
         persistCurrentProgress()
+        pendingStartMs = startAtMs
         isLiveStream = false
         isDirectVod = false
         directStreamUrl = null
@@ -1456,21 +1465,18 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun resolveAndPlaySingleHoster(hoster: HosterLink) {
+    /** Nach der Rückkehr (Home-Taste, Bildschirmschoner): erst den zuletzt laufenden Hoster, dann die übrigen. */
+    private fun resumeWithHoster(hoster: HosterLink) {
         val ep = currentEpisode ?: return
-        persistCurrentProgress()
         isResolving = true
         errorMessage = null
         statusMessage = "Starte …"
-
-        lifecycleScope.launch {
-            runCatching {
-                StreamResolver.resolveHoster(hoster)
-            }.onSuccess { resolved ->
-                activeHoster = hoster
-                isResolving = false
-                startExoPlayer(ep, resolved)
-            }.onFailure { err ->
+        val others = availableHosters
+            .filter { it.redirectPath != hoster.redirectPath && it.redirectPath !in failedHosterPaths }
+            .sortedWith(compareBy<HosterLink> { if (it.langKey == selectedLangKey) 0 else 1 })
+        resolveJob?.cancel()
+        resolveJob = lifecycleScope.launch {
+            if (!playFirstWorkingHoster(ep, listOf(hoster) + others)) {
                 isResolving = false
                 errorMessage = "Wiedergabe fehlgeschlagen. Bitte erneut versuchen."
             }
@@ -1480,12 +1486,11 @@ class PlayerActivity : ComponentActivity() {
     private fun startExoPlayer(episode: EpisodeItem, stream: ResolvedStream) {
         // Adressen eigener Listen enthalten Benutzername und Passwort: nie im Klartext ins Protokoll
         Log.i("PlayerActivity", "Starting ExoPlayer url=${LiveTvRepository.maskCredentials(stream.streamUrl)}")
-        val resumePos = if (isLiveStream) {
-            0L
-        } else if (currentPositionMs > 5_000L) {
-            currentPositionMs
-        } else {
-            LocalStorage.getSavedPositionForEpisode(episode.path)
+        val resumePos = when {
+            isLiveStream -> 0L
+            pendingStartMs > 5_000L -> pendingStartMs
+            currentPositionMs > 5_000L -> currentPositionMs
+            else -> LocalStorage.getSavedPositionForEpisode(episode.path)
         }
 
         releasePlayer()
@@ -1511,7 +1516,11 @@ class PlayerActivity : ComponentActivity() {
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         isBuffering = playbackState == Player.STATE_BUFFERING
-                        if (playbackState == Player.STATE_READY) liveRetryCount = 0
+                        if (playbackState == Player.STATE_READY) {
+                            liveRetryCount = 0
+                            // Startstelle gilt bis zur ersten erfolgreichen Wiedergabe, auch für Ersatz-Hoster
+                            pendingStartMs = 0L
+                        }
                         if (isLiveStream && playbackState == Player.STATE_ENDED) {
                             reconnectLive("Sender unterbrochen")
                         }
@@ -1610,8 +1619,17 @@ class PlayerActivity : ComponentActivity() {
                 positionMs = pos,
                 durationMs = dur,
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            // Im Abspann beendet: "Weiterschauen" bietet dann die nächste Folge an
+            nextEpisode = findNextEpisode()
         )
+    }
+
+    /** Laufenden Inhalt beenden, nachdem sein Fortschritt (mit seinen eigenen Angaben) gesichert ist. */
+    private fun stopCurrentContent() {
+        persistCurrentProgress()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -2005,7 +2023,7 @@ class PlayerActivity : ComponentActivity() {
             releasedInBackground = false
             when {
                 isLiveStream || isDirectVod -> reconnectLive()
-                activeHoster != null -> resolveAndPlaySingleHoster(activeHoster!!)
+                activeHoster != null -> resumeWithHoster(activeHoster!!)
                 else -> currentEpisode?.let { loadEpisodeAndPlay(it) }
             }
         }

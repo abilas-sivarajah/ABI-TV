@@ -11,7 +11,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -88,6 +88,8 @@ fun DetailScreen(
     var selectedLanguage by remember { mutableStateOf(LocalStorage.preferredLanguage) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    // Zählt bei "Erneut versuchen" hoch und lädt neu (dieselbe Staffel noch einmal zu setzen änderte nichts)
+    var reloadKey by remember { mutableStateOf(0) }
 
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
     val watchedSet by LocalStorage.watchedEpisodesFlow.collectAsState()
@@ -104,7 +106,7 @@ fun DetailScreen(
     val primaryFocusRequester = remember { FocusRequester() }
     val loadingBackFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(animeSlug, selectedSeasonPath) {
+    LaunchedEffect(animeSlug, selectedSeasonPath, reloadKey) {
         isLoading = true
         errorMsg = null
         runCatching {
@@ -190,7 +192,7 @@ fun DetailScreen(
                         TvFocusableButton(
                             text = "Erneut versuchen",
                             isPrimary = true,
-                            onClick = { selectedSeasonPath = selectedSeasonPath }
+                            onClick = { reloadKey++ }
                         )
                     }
                 }
@@ -297,7 +299,11 @@ fun DetailScreen(
                             if (savedProgress != null) {
                                 item {
                                     TvFocusableButton(
-                                        text = "▶ Weiterschauen (S${savedProgress.seasonLabel} E${savedProgress.episodeNumber})",
+                                        text = if (savedProgress.isUpNext) {
+                                            "▶ Nächste Folge (${savedProgress.episodeLabel})"
+                                        } else {
+                                            "▶ Weiterschauen (${savedProgress.episodeLabel})"
+                                        },
                                         isPrimary = true,
                                         modifier = Modifier.focusRequester(primaryFocusRequester),
                                         onClick = {
@@ -427,6 +433,19 @@ fun DetailScreen(
                             modifier = Modifier.width(22.dp).height(22.dp),
                             strokeWidth = 2.dp
                         )
+                    } else if (errorMsg != null) {
+                        // Staffelwechsel fehlgeschlagen: sonst blieb still die vorige Staffel stehen
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Staffel konnte nicht geladen werden",
+                                color = TextSecondary,
+                                fontSize = 13.sp
+                            )
+                            TvFocusableButton(text = "Erneut versuchen", onClick = { reloadKey++ })
+                        }
                     }
                 }
             }
@@ -434,9 +453,13 @@ fun DetailScreen(
             // 4. Episodenliste
             items(currentDetail.episodes, key = { it.path }) { episode ->
                 val isWatched = episode.path in watchedSet
+                val progress = savedProgress
+                    ?.takeIf { it.episodePath == episode.path && !it.isUpNext && !it.isFinished }
+                    ?.progressFraction
                 EpisodeRowCard(
                     episode = episode,
                     isWatched = isWatched,
+                    progress = progress,
                     onClick = {
                         onPlayEpisode(
                             currentDetail,
@@ -473,6 +496,8 @@ private fun InfoPill(text: String) {
 private fun EpisodeRowCard(
     episode: EpisodeItem,
     isWatched: Boolean,
+    /** Begonnene Folge: Anteil, der schon geschaut ist (null = nicht begonnen). */
+    progress: Float?,
     onClick: () -> Unit
 ) {
     var hasFocus by remember { mutableStateOf(false) }
@@ -500,7 +525,8 @@ private fun EpisodeRowCard(
                 color = if (isFocused) FocusBorder else Color.White.copy(alpha = 0.08f),
                 shape = RoundedCornerShape(12.dp)
             )
-            .focusable()
+            // clickable ist selbst fokussierbar; ein zusätzliches focusable() davor erzeugte einen zweiten
+            // Fokus-Knoten, auf dem Enter nichts auslöst
             .clickable { onClick() }
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -569,6 +595,19 @@ private fun EpisodeRowCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+
+                if (progress != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { progress.coerceIn(0.03f, 1f) },
+                        modifier = Modifier
+                            .width(220.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = AccentCyan,
+                        trackColor = Color.White.copy(alpha = 0.15f)
+                    )
+                }
             }
         }
 
@@ -582,7 +621,7 @@ private fun EpisodeRowCard(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "▶ Abspielen",
+                text = if (progress != null) "▶ Fortsetzen" else "▶ Abspielen",
                 color = if (isFocused) AccentCyan else TextSecondary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold

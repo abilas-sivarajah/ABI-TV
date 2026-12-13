@@ -716,7 +716,7 @@ private fun MobileStartTab(
 
         if (continueWatching.isNotEmpty()) {
             item(key = "start_continue") {
-                MobileContinueRow(entries = continueWatching, onResumeWatch = onResumeWatch)
+                MobileContinueRow(entries = continueWatching, onResumeWatch = onResumeWatch, onShowTitle = onShowTitle)
             }
         }
 
@@ -807,7 +807,7 @@ private fun MobileAnimesTab(
         // Weiterschauen
         if (continueWatching.isNotEmpty()) {
             item(key = "anime_continue") {
-                MobileContinueRow(entries = continueWatching, onResumeWatch = onResumeWatch)
+                MobileContinueRow(entries = continueWatching, onResumeWatch = onResumeWatch, onShowTitle = onShowTitle)
             }
         }
 
@@ -828,7 +828,8 @@ private fun MobileAnimesTab(
 @Composable
 private fun MobileContinueRow(
     entries: List<WatchProgressEntry>,
-    onResumeWatch: (WatchProgressEntry) -> Unit
+    onResumeWatch: (WatchProgressEntry) -> Unit,
+    onShowTitle: (AnimeCard) -> Unit
 ) {
     Column {
         Text(
@@ -843,7 +844,11 @@ private fun MobileContinueRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(entries, key = { it.animeSlug }) { entry ->
-                MobileContinueCard(entry = entry, onClick = { onResumeWatch(entry) })
+                MobileContinueCard(
+                    entry = entry,
+                    onClick = { onResumeWatch(entry) },
+                    onShowInfo = { onShowTitle(AnimeCard(slug = entry.animeSlug, title = entry.animeTitle, coverUrl = entry.coverUrl)) }
+                )
             }
         }
     }
