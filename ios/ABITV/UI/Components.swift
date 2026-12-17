@@ -278,8 +278,7 @@ public struct CastBottomSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Kopplung für den Abgleich zeigen die Einstellungen an, nicht dieses Fenster
-                    if let pairingState = castManager.pairing, !pairingState.forSync {
+                    if let pairingState = castManager.pairing {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Mit \(pairingState.device.name) koppeln")
                                 .font(.system(size: 16, weight: .bold))

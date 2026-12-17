@@ -64,14 +64,11 @@ public struct PairingUiState: Equatable, Sendable {
     public let device: CastDevice
     public var isBusy: Bool = false
     public var error: String?
-    /// Kopplung für die Auswahl als Sync-Gerät: danach nicht zum Abspielen verbinden.
-    public var forSync: Bool = false
 
-    public init(device: CastDevice, isBusy: Bool = false, error: String? = nil, forSync: Bool = false) {
+    public init(device: CastDevice, isBusy: Bool = false, error: String? = nil) {
         self.device = device
         self.isBusy = isBusy
         self.error = error
-        self.forSync = forSync
     }
 }
 
@@ -196,10 +193,8 @@ public final class IosCastManager: ObservableObject {
         }
     }
 
-    /// Fordert am Gerät (erneut) einen Kopplungscode an. Mit `forSync` wird es danach als Sync-Gerät
-    /// gewählt statt zum Abspielen verbunden.
-    public func requestPairing(_ device: CastDevice, forSync: Bool = false) {
-        pairing = PairingUiState(device: device, isBusy: true, forSync: forSync)
+    public func requestPairing(_ device: CastDevice) {
+        pairing = PairingUiState(device: device, isBusy: true)
         let name = clientName
         Task {
             guard let url = URL(string: "http://\(device.hostAddress):\(device.port)/pair/start") else { return }
@@ -212,22 +207,17 @@ public final class IosCastManager: ObservableObject {
                 let (_, resp) = try await fastSession.data(for: req)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
                 if (200..<300).contains(code) {
-                    pairing = PairingUiState(device: device, forSync: forSync)
+                    pairing = PairingUiState(device: device)
                 } else if code == 429 {
                     pairing = PairingUiState(
                         device: device,
-                        error: "Zu viele falsche Codes. Bitte 30 Sekunden warten und dann einen neuen Code anfordern.",
-                        forSync: forSync
+                        error: "Zu viele falsche Codes. Bitte 30 Sekunden warten und dann einen neuen Code anfordern."
                     )
                 } else {
-                    pairing = PairingUiState(
-                        device: device,
-                        error: "Der Fernseher hat die Kopplung abgelehnt (\(code)).",
-                        forSync: forSync
-                    )
+                    pairing = PairingUiState(device: device, error: "Der Fernseher hat die Kopplung abgelehnt (\(code)).")
                 }
             } catch {
-                pairing = PairingUiState(device: device, error: "Fernseher nicht erreichbar.", forSync: forSync)
+                pairing = PairingUiState(device: device, error: "Fernseher nicht erreichbar.")
             }
         }
     }
@@ -235,8 +225,7 @@ public final class IosCastManager: ObservableObject {
     public func submitPairingCode(_ code: String) {
         guard let state = pairing else { return }
         let device = state.device
-        let forSync = state.forSync
-        pairing = PairingUiState(device: device, isBusy: true, error: nil, forSync: forSync)
+        pairing = PairingUiState(device: device, isBusy: true, error: nil)
         let digits = code.filter { $0.isNumber }
         let name = clientName
 
@@ -255,7 +244,7 @@ public final class IosCastManager: ObservableObject {
                     let token = (obj["token"] as? String) ?? ""
                     let tvId = (obj["tvId"] as? String) ?? device.tvId
                     guard !token.isEmpty, !tvId.isEmpty else {
-                        pairing = PairingUiState(device: device, error: "Ungültige Antwort vom Fernseher.", forSync: forSync)
+                        pairing = PairingUiState(device: device, error: "Ungültige Antwort vom Fernseher.")
                         return
                     }
                     prefs.set(token, forKey: Self.keyTokenPrefix + tvId)
@@ -263,12 +252,7 @@ public final class IosCastManager: ObservableObject {
                     var updated = device
                     updated.tvId = tvId
                     updated.protocol = max(device.protocol, 2)
-                    if forSync {
-                        addDiscovered(updated)
-                        IosSyncManager.shared.select(updated)
-                    } else {
-                        finishConnect(updated)
-                    }
+                    finishConnect(updated)
                     return
                 }
                 let errText: String
@@ -283,9 +267,9 @@ public final class IosCastManager: ObservableObject {
                 default:
                     errText = "Kopplung fehlgeschlagen (\(status))."
                 }
-                pairing = PairingUiState(device: device, error: errText, forSync: forSync)
+                pairing = PairingUiState(device: device, error: errText)
             } catch {
-                pairing = PairingUiState(device: device, error: "Fernseher nicht erreichbar.", forSync: forSync)
+                pairing = PairingUiState(device: device, error: "Fernseher nicht erreichbar.")
             }
         }
     }
@@ -468,61 +452,6 @@ public final class IosCastManager: ObservableObject {
             statusPollTask?.cancel()
         }
         showMessage("Die Kopplung mit \(device.name) wurde aufgehoben. Bitte neu verbinden.")
-    }
-
-    // MARK: - Für den Abgleich (IosSyncManager)
-
-    /// Kopplungs-Token für das Gerät mit dieser Kennung, oder nil.
-    public func tokenForTvId(_ tvId: String) -> String? {
-        guard !tvId.isEmpty else { return nil }
-        return prefs.string(forKey: Self.keyTokenPrefix + tvId)
-    }
-
-    /// Das Gerät kennt unser Token nicht mehr: vergessen, damit neu gekoppelt wird.
-    public func forgetToken(_ tvId: String) {
-        guard !tvId.isEmpty else { return }
-        prefs.removeObject(forKey: Self.keyTokenPrefix + tvId)
-    }
-
-    /// Fragt /ping an dieser Adresse ab; nil, wenn dort kein ABI TV antwortet.
-    public func probeAt(hostAddress: String, port: Int) async -> CastDevice? {
-        guard let device = await probe(CastDevice(name: "", hostAddress: hostAddress, port: port)) else { return nil }
-        addDiscovered(device)
-        return device
-    }
-
-    /// Ist das iPhone dort gekoppelt und kennt das Gerät die Kopplung noch? Ein abgelehntes Token wird vergessen.
-    public func hasValidPairing(_ device: CastDevice) async -> Bool {
-        guard device.protocol >= 2, tokenFor(device) != nil else { return false }
-        if await isTokenAccepted(device) { return true }
-        forgetToken(device.tvId)
-        return false
-    }
-
-    /// Sucht im WLAN das Gerät mit dieser Kennung (läuft gerade eine Suche, wird deren Ergebnis abgewartet).
-    /// Liefert es nur, wenn es unter seiner aktuellen Adresse mit genau dieser Kennung antwortet.
-    public func findDevice(tvId: String) async -> CastDevice? {
-        guard !tvId.isEmpty else { return nil }
-        if isSearching {
-            for _ in 0..<40 where isSearching {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-            }
-        } else {
-            async let udpTask: Void = sendUdpBroadcasts()
-            async let subnetTask: Void = scanLocalSubnet()
-            _ = await (udpTask, subnetTask)
-        }
-        for candidate in discoveredDevices where candidate.tvId == tvId {
-            if let fresh = await probe(candidate), fresh.tvId == tvId {
-                return fresh
-            }
-        }
-        return nil
-    }
-
-    /// Ist das iPhone in einem WLAN (oder per Kabel) statt nur im Mobilfunk?
-    public nonisolated static func hasLocalNetwork() -> Bool {
-        !localIPv4Addresses().isEmpty
     }
 
     private func isUsable(_ device: CastDevice) -> Bool {

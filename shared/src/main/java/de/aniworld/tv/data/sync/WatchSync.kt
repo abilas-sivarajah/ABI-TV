@@ -8,7 +8,7 @@ import de.aniworld.tv.data.model.WatchProgressEntry
 
 /**
  * Stand, den das Handy mit seinem Sync-Gerät (PC oder Fernseher) austauscht: gesehene Folgen,
- * "Weiterschauen" und Merkliste. Das gleiche JSON-Format nutzt die iPhone-App (WatchSync.swift).
+ * "Weiterschauen" und Merkliste.
  */
 data class SyncState(
     val version: Int = WatchSync.FORMAT_VERSION,

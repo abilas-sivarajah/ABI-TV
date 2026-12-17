@@ -13,7 +13,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-/** Gleiche Fälle wie `testWatchSync…` auf dem iPhone (ABITVTests.swift). */
 class WatchSyncTest {
 
     private fun progress(slug: String, episode: Int, updatedAt: Long, positionMs: Long = 600_000) = WatchProgressEntry(
@@ -88,12 +87,12 @@ class WatchSyncTest {
 
     @Test
     fun ausWeiterschauenEntferntBleibtEntferntBisWiederGeschautWird() {
-        val iphone = SyncState(progressRemoved = mapOf("one-piece" to 100))
+        val phone = SyncState(progressRemoved = mapOf("one-piece" to 100))
         val pcOld = SyncState(progress = listOf(progress("one-piece", 3, updatedAt = 90)))
-        assertTrue(WatchSync.merge(iphone, pcOld).progress.isEmpty())
+        assertTrue(WatchSync.merge(phone, pcOld).progress.isEmpty())
 
         val pcNew = SyncState(progress = listOf(progress("one-piece", 4, updatedAt = 110)))
-        assertEquals(4, WatchSync.merge(iphone, pcNew).progress.single().episodeNumber)
+        assertEquals(4, WatchSync.merge(phone, pcNew).progress.single().episodeNumber)
     }
 
     @Test
