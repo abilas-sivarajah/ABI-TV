@@ -88,6 +88,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import de.aniworld.mobile.ui.components.SyncSettingsCard
 import de.aniworld.mobile.ui.components.CastActionButton
 import de.aniworld.mobile.ui.components.MiniRemoteBar
 import de.aniworld.mobile.ui.components.MobileAnimeCard
@@ -556,6 +557,11 @@ fun MobileHomeScreen(
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Abgleich von Verlauf und Merkliste mit genau einem PC bzw. Fernseher
+                SyncSettingsCard()
 
                 Spacer(modifier = Modifier.height(16.dp))
 

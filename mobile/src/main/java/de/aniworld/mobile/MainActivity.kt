@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import de.aniworld.mobile.cast.MobileCastManager
+import de.aniworld.mobile.cast.MobileSyncManager
 import de.aniworld.mobile.ui.components.CastBottomSheet
 import de.aniworld.mobile.ui.components.IntroAnimation
 import de.aniworld.mobile.ui.screens.MobileDetailScreen
@@ -58,6 +59,7 @@ class MainActivity : ComponentActivity() {
         // Nur beim echten Start, nicht wenn Android die Activity neu aufbaut
         showIntro = savedInstanceState == null
         MobileCastManager.init(this)
+        MobileSyncManager.init(this)
         loadHomeCatalog()
 
         // Prüfe im Hintergrund automatisch auf GitHub-Updates
@@ -140,6 +142,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Beim Öffnen und nach dem Player: Verlauf und Merkliste mit dem Sync-Gerät abgleichen
+        MobileSyncManager.onAppVisible()
+    }
+
+    override fun onStop() {
+        MobileSyncManager.onAppHidden()
+        super.onStop()
     }
 
     override fun onResume() {

@@ -17,12 +17,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -61,7 +64,9 @@ data class TvPlaybackStatus(
 data class PairingUiState(
     val device: CastDevice,
     val isBusy: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    /** Nach dem Koppeln aufgerufen statt mit dem Gerät zu verbinden (z. B. Auswahl als Sync-Gerät). */
+    val afterPairing: ((CastDevice) -> Unit)? = null
 )
 
 object MobileCastManager {
@@ -206,9 +211,12 @@ object MobileCastManager {
         }
     }
 
-    /** Fordert am Fernseher (erneut) einen Kopplungscode an. */
-    fun requestPairing(device: CastDevice) {
-        _pairing.value = PairingUiState(device, isBusy = true)
+    /**
+     * Fordert am Fernseher (erneut) einen Kopplungscode an. Ohne [afterPairing] wird nach dem Koppeln
+     * mit dem Gerät verbunden, sonst nur [afterPairing] aufgerufen.
+     */
+    fun requestPairing(device: CastDevice, afterPairing: ((CastDevice) -> Unit)? = null) {
+        _pairing.value = PairingUiState(device, isBusy = true, afterPairing = afterPairing)
         scope.launch {
             try {
                 val payload = JsonObject().apply { addProperty("clientName", clientName) }.toString()
@@ -218,17 +226,22 @@ object MobileCastManager {
                     .build()
                 httpClient.newCall(req).execute().use { res ->
                     _pairing.value = when {
-                        res.isSuccessful -> PairingUiState(device)
+                        res.isSuccessful -> PairingUiState(device, afterPairing = afterPairing)
                         res.code == 429 -> PairingUiState(
                             device,
-                            error = "Zu viele falsche Codes. Bitte 30 Sekunden warten und dann einen neuen Code anfordern."
+                            error = "Zu viele falsche Codes. Bitte 30 Sekunden warten und dann einen neuen Code anfordern.",
+                            afterPairing = afterPairing
                         )
-                        else -> PairingUiState(device, error = "Der Fernseher hat die Kopplung abgelehnt (${res.code}).")
+                        else -> PairingUiState(
+                            device,
+                            error = "Der Fernseher hat die Kopplung abgelehnt (${res.code}).",
+                            afterPairing = afterPairing
+                        )
                     }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Kopplung anfordern fehlgeschlagen", e)
-                _pairing.value = PairingUiState(device, error = "Fernseher nicht erreichbar.")
+                _pairing.value = PairingUiState(device, error = "Fernseher nicht erreichbar.", afterPairing = afterPairing)
             }
         }
     }
@@ -258,7 +271,14 @@ object MobileCastManager {
                         }
                         prefs.edit().putString(KEY_TOKEN_PREFIX + tvId, token).apply()
                         _pairing.value = null
-                        finishConnect(device.copy(tvId = tvId, protocol = 2))
+                        val paired = device.copy(tvId = tvId, protocol = maxOf(device.protocol, 2))
+                        val after = state.afterPairing
+                        if (after != null) {
+                            addDiscovered(paired)
+                            after(paired)
+                        } else {
+                            finishConnect(paired)
+                        }
                         return@use
                     }
                     _pairing.value = state.copy(
@@ -477,6 +497,49 @@ object MobileCastManager {
             statusPollJob?.cancel()
         }
         toast("Die Kopplung mit ${device.name} wurde aufgehoben. Bitte neu verbinden.")
+    }
+
+    // ------------------- Für den Abgleich (MobileSyncManager) -------------------
+
+    /** Kopplungs-Token für das Gerät mit dieser Kennung, oder null. */
+    fun tokenForTvId(tvId: String): String? =
+        tvId.takeIf { it.isNotEmpty() }?.let { prefs.getString(KEY_TOKEN_PREFIX + it, null) }
+
+    /** Das Gerät kennt unser Token nicht mehr: vergessen, damit neu gekoppelt wird. */
+    fun forgetToken(tvId: String) {
+        if (tvId.isNotEmpty()) prefs.edit().remove(KEY_TOKEN_PREFIX + tvId).apply()
+    }
+
+    /** Fragt /ping an dieser Adresse ab; null, wenn dort kein ABI TV antwortet. */
+    suspend fun probeAt(hostAddress: String, port: Int): CastDevice? = withContext(Dispatchers.IO) {
+        probe(CastDevice(name = "", hostAddress = hostAddress, port = port))?.also { addDiscovered(it) }
+    }
+
+    /** Ist das Handy dort gekoppelt und kennt das Gerät die Kopplung noch? Ein abgelehntes Token wird vergessen. */
+    suspend fun hasValidPairing(device: CastDevice): Boolean = withContext(Dispatchers.IO) {
+        if (device.protocol < 2 || tokenFor(device) == null) return@withContext false
+        if (isTokenAccepted(device)) return@withContext true
+        forgetToken(device.tvId)
+        false
+    }
+
+    /**
+     * Sucht im WLAN das Gerät mit dieser Kennung (läuft gerade eine Suche, wird deren Ergebnis abgewartet).
+     * Liefert es nur, wenn es unter seiner aktuellen Adresse mit genau dieser Kennung antwortet.
+     */
+    suspend fun findDeviceById(tvId: String): CastDevice? = withContext(Dispatchers.IO) {
+        if (tvId.isEmpty()) return@withContext null
+        if (_isSearching.value) {
+            withTimeoutOrNull(12_000L) { _isSearching.first { !it } }
+        } else {
+            coroutineScope {
+                launch { sendUdpBroadcasts() }
+                launch { scanLocalSubnet() }
+            }
+        }
+        _discoveredDevices.value
+            .filter { it.tvId == tvId }
+            .firstNotNullOfOrNull { candidate -> probe(candidate)?.takeIf { it.tvId == tvId } }
     }
 
     /** Ohne Kopplung nutzbar (alte TV-App) oder bereits gekoppelt. */

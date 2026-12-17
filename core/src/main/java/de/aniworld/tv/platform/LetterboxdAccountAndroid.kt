@@ -113,19 +113,13 @@ object LetterboxdAccountAndroid {
 
     private fun startWatchlistSync(scope: CoroutineScope) {
         scope.launch {
-            var previous: Set<String>? = null
-            LocalStorage.watchlistFlow.collect { list ->
-                val slugs = list.map { it.cleanSlug }.toSet()
-                val before = previous
-                previous = slugs
-                // Beim Start nur den Stand merken; danach zählen nur neu hinzugefügte Titel
-                if (before == null || !isListOwner) return@collect
-                list.filter { it.cleanSlug !in before }.forEach { card ->
-                    scope.launch {
-                        runCatching { addToFeaturedList(card) }.onFailure {
-                            AppLog.e(TAG, "„${card.title}“ nicht zur Empfehlungsliste hinzugefügt", it)
-                            _status.value = "„${card.title}“ nicht hinzugefügt: ${it.message ?: it.javaClass.simpleName}"
-                        }
+            // Nur Titel, die auf diesem Gerät auf die Merkliste kamen – nicht die aus dem Abgleich mit einem anderen Gerät
+            LocalStorage.watchlistAdditions.collect { card ->
+                if (!isListOwner) return@collect
+                scope.launch {
+                    runCatching { addToFeaturedList(card) }.onFailure {
+                        AppLog.e(TAG, "„${card.title}“ nicht zur Empfehlungsliste hinzugefügt", it)
+                        _status.value = "„${card.title}“ nicht hinzugefügt: ${it.message ?: it.javaClass.simpleName}"
                     }
                 }
             }

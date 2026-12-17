@@ -19,6 +19,7 @@ struct ABITVApp: App {
 struct RootContainerView: View {
     @ObservedObject private var castManager = IosCastManager.shared
     @ObservedObject private var storage = LocalStorage.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showIntro: Bool = true
     @State private var selectedCard: AnimeCard? = nil
@@ -169,8 +170,22 @@ struct RootContainerView: View {
                 .presentationDetents([.medium, .large])
             }
         }
+        .onChange(of: scenePhase) { phase in
+            // Beim Öffnen und beim Verlassen: Verlauf und Merkliste mit dem Sync-Gerät abgleichen
+            switch phase {
+            case .active: IosSyncManager.shared.onAppVisible()
+            case .background: IosSyncManager.shared.onAppHidden()
+            default: break
+            }
+        }
+        .onChange(of: activePlayback == nil) { playerClosed in
+            if playerClosed { IosSyncManager.shared.onPlayerClosed() }
+        }
         .task {
             castManager.initialize()
+            IosSyncManager.shared.start()
+            // Beim Start meldet scenePhase keinen Wechsel: hier den ersten Abgleich anstoßen
+            IosSyncManager.shared.onAppVisible()
             // Erst nach der Start-Animation prüfen, damit der Update-Dialog nicht über dem Intro aufgeht
             try? await Task.sleep(nanoseconds: 3_200_000_000)
             if case .available(let release) = await UpdateManager.checkForUpdate(forceCheck: false) {

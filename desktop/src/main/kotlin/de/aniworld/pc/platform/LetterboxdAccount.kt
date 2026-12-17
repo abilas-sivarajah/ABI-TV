@@ -253,27 +253,18 @@ object LetterboxdAccount {
 
     private fun startWatchlistSync(scope: CoroutineScope) {
         scope.launch {
-            var previous: Set<String>? = null
-            LocalStorage.watchlistFlow.collect { list ->
-                val slugs = list.map { it.cleanSlug }.toSet()
-                val before = previous
-                previous = slugs
-                // Beim Start nur den Stand merken; danach zählen nur neu hinzugefügte Titel
-                if (before == null) return@collect
-                val added = list.filter { it.cleanSlug !in before }
-                if (added.isEmpty()) return@collect
+            // Nur Titel, die auf diesem Gerät auf die Merkliste kamen – nicht die aus dem Abgleich mit dem Handy
+            LocalStorage.watchlistAdditions.collect { card ->
                 if (!isListOwner) {
-                    AppLog.i(TAG, "Watchlist: ${added.size} neu, aber angemeldet als ${_username.value} – Empfehlungsliste bleibt")
+                    AppLog.i(TAG, "Watchlist: „${card.title}“ neu, aber angemeldet als ${_username.value} – Empfehlungsliste bleibt")
                     return@collect
                 }
-                added.forEach { card ->
-                    AppLog.i(TAG, "Watchlist: „${card.title}“ neu (${card.cleanSlug}) – trage in die Empfehlungsliste ein")
-                    scope.launch {
-                        // Fehler nie still schlucken: in den Einstellungen anzeigen und protokollieren
-                        runCatching { addToFeaturedList(card) }.onFailure {
-                            AppLog.e(TAG, "„${card.title}“ nicht zur Empfehlungsliste hinzugefügt", it)
-                            _status.value = "„${card.title}“ nicht hinzugefügt: ${it.message ?: it.javaClass.simpleName}"
-                        }
+                AppLog.i(TAG, "Watchlist: „${card.title}“ neu (${card.cleanSlug}) – trage in die Empfehlungsliste ein")
+                scope.launch {
+                    // Fehler nie still schlucken: in den Einstellungen anzeigen und protokollieren
+                    runCatching { addToFeaturedList(card) }.onFailure {
+                        AppLog.e(TAG, "„${card.title}“ nicht zur Empfehlungsliste hinzugefügt", it)
+                        _status.value = "„${card.title}“ nicht hinzugefügt: ${it.message ?: it.javaClass.simpleName}"
                     }
                 }
             }

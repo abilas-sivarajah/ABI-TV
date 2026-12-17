@@ -135,7 +135,8 @@ fun CastBottomSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            pairing?.let { state ->
+            // Kopplung für den Abgleich zeigt die Einstellungen an, nicht dieses Fenster
+            pairing?.takeIf { it.afterPairing == null }?.let { state ->
                 PairingCard(state)
                 Spacer(modifier = Modifier.height(18.dp))
             }
@@ -326,7 +327,7 @@ fun CastBottomSheet(
 }
 
 @Composable
-private fun PairingCard(state: PairingUiState) {
+internal fun PairingCard(state: PairingUiState) {
     var code by remember(state.device.id) { mutableStateOf("") }
     val canSubmit = code.length == 6 && !state.isBusy
     val submit = { if (canSubmit) MobileCastManager.submitPairingCode(code) }
@@ -396,7 +397,7 @@ private fun PairingCard(state: PairingUiState) {
                 Text("Abbrechen", color = TextSecondary, fontSize = 13.sp)
             }
             TextButton(
-                onClick = { MobileCastManager.requestPairing(state.device) },
+                onClick = { MobileCastManager.requestPairing(state.device, state.afterPairing) },
                 enabled = !state.isBusy
             ) {
                 Text("Neuen Code anfordern", color = AccentCyan, fontSize = 13.sp)

@@ -1016,102 +1016,108 @@ public struct HomeView: View {
 
 
     private var settingsSheetContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Einstellungen & Info")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(AbiTheme.textPrimary)
-                Spacer()
-                Button("Fertig") {
-                    showSettingsSheet = false
+        // Scrollbar: mit dem Abgleich passt der Inhalt bei halber Höhe nicht mehr auf kleine iPhones
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Einstellungen & Info")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(AbiTheme.textPrimary)
+                    Spacer()
+                    Button("Fertig") {
+                        showSettingsSheet = false
+                    }
+                    .foregroundColor(AbiTheme.accentCyan)
                 }
-                .foregroundColor(AbiTheme.accentCyan)
-            }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Bevorzugte Sprache (Animes)")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(AbiTheme.textSecondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Bevorzugte Sprache (Animes)")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(AbiTheme.textSecondary)
 
-                ForEach(LanguageOption.allCases, id: \.self) { lang in
-                    let selected = storage.preferredLanguage == lang
+                    ForEach(LanguageOption.allCases, id: \.self) { lang in
+                        let selected = storage.preferredLanguage == lang
+                        Button {
+                            storage.preferredLanguage = lang
+                        } label: {
+                            HStack {
+                                Text(lang.fullLabel)
+                                    .font(.system(size: 14, weight: selected ? .bold : .regular))
+                                    .foregroundColor(AbiTheme.textPrimary)
+                                Spacer()
+                                if selected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(AbiTheme.accentCyan)
+                                }
+                            }
+                            .padding(12)
+                            .background(selected ? AbiTheme.accentCyan.opacity(0.18) : AbiTheme.bgSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Divider().background(Color.white.opacity(0.1))
+
+                // Abgleich von Verlauf und Merkliste mit genau einem PC bzw. Fernseher
+                SyncSettingsView()
+
+                Divider().background(Color.white.opacity(0.1))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("ABI-TV iOS • Version v\(UpdateManager.getCurrentVersionName())")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(AbiTheme.textSecondary)
+
+                    Text("DNS-over-HTTPS (Cloudflare 1.1.1.1) aktiv zur Umgehung von CUII-Netzsperren.")
+                        .font(.system(size: 11))
+                        .foregroundColor(AbiTheme.textMuted)
+
                     Button {
-                        storage.preferredLanguage = lang
-                    } label: {
-                        HStack {
-                            Text(lang.fullLabel)
-                                .font(.system(size: 14, weight: selected ? .bold : .regular))
-                                .foregroundColor(AbiTheme.textPrimary)
-                            Spacer()
-                            if selected {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundColor(AbiTheme.accentCyan)
+                        isCheckingUpdate = true
+                        updateStatusMessage = nil
+                        Task {
+                            let result = await UpdateManager.checkForUpdate(forceCheck: true)
+                            await MainActor.run {
+                                isCheckingUpdate = false
+                                switch result {
+                                case .available(let release):
+                                    pendingUpdateRelease = release
+                                    showSettingsSheet = false
+                                case .upToDate:
+                                    updateStatusMessage = "Du nutzt bereits die aktuellste Version (v\(UpdateManager.getCurrentVersionName()))."
+                                case .failed(let msg):
+                                    updateStatusMessage = msg
+                                }
                             }
                         }
-                        .padding(12)
-                        .background(selected ? AbiTheme.accentCyan.opacity(0.18) : AbiTheme.bgSurface)
+                    } label: {
+                        HStack {
+                            if isCheckingUpdate {
+                                ProgressView().tint(AbiTheme.onAccent)
+                            }
+                            Text(isCheckingUpdate ? "Prüfe auf GitHub..." : "Nach Updates suchen")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(AbiTheme.onAccent)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(AbiTheme.accentCyan)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
+                    .disabled(isCheckingUpdate)
+
+                    if let msg = updateStatusMessage {
+                        Text(msg)
+                            .font(.system(size: 12))
+                            .foregroundColor(AbiTheme.accentEmerald)
+                    }
                 }
             }
-
-            Divider().background(Color.white.opacity(0.1))
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("ABI-TV iOS • Version v\(UpdateManager.getCurrentVersionName())")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(AbiTheme.textSecondary)
-
-                Text("DNS-over-HTTPS (Cloudflare 1.1.1.1) aktiv zur Umgehung von CUII-Netzsperren.")
-                    .font(.system(size: 11))
-                    .foregroundColor(AbiTheme.textMuted)
-
-                Button {
-                    isCheckingUpdate = true
-                    updateStatusMessage = nil
-                    Task {
-                        let result = await UpdateManager.checkForUpdate(forceCheck: true)
-                        await MainActor.run {
-                            isCheckingUpdate = false
-                            switch result {
-                            case .available(let release):
-                                pendingUpdateRelease = release
-                                showSettingsSheet = false
-                            case .upToDate:
-                                updateStatusMessage = "Du nutzt bereits die aktuellste Version (v\(UpdateManager.getCurrentVersionName()))."
-                            case .failed(let msg):
-                                updateStatusMessage = msg
-                            }
-                        }
-                    }
-                } label: {
-                    HStack {
-                        if isCheckingUpdate {
-                            ProgressView().tint(AbiTheme.onAccent)
-                        }
-                        Text(isCheckingUpdate ? "Prüfe auf GitHub..." : "Nach Updates suchen")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(AbiTheme.onAccent)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(AbiTheme.accentCyan)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
-                .disabled(isCheckingUpdate)
-
-                if let msg = updateStatusMessage {
-                    Text(msg)
-                        .font(.system(size: 12))
-                        .foregroundColor(AbiTheme.accentEmerald)
-                }
-            }
-
-            Spacer()
+            .padding(20)
         }
-        .padding(20)
         .background(AbiTheme.bgElevated.ignoresSafeArea())
         .preferredColorScheme(.dark)
     }

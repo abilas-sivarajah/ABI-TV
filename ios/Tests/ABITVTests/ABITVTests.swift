@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import ABITVCore
 
 final class ABITVTests: XCTestCase {
@@ -760,5 +761,128 @@ final class ABITVTests: XCTestCase {
         XCTAssertEqual(channels.first?.streamUrl, "http://srv.example:8080/u/p/1")
         XCTAssertEqual(channels.first?.group, "TR SPOR")
         XCTAssertEqual(channels.last?.streamUrl, "http://srv.example:8080/u/p/2")
+    }
+
+    // MARK: - Abgleich mit dem Sync-Gerät (gleiche Fälle wie WatchSyncTest.kt)
+
+    private func syncProgress(_ slug: String, _ episode: Int, updatedAt: Int64, positionMs: Int64 = 600_000) -> WatchProgressEntry {
+        WatchProgressEntry(
+            animeSlug: slug, animeTitle: slug, coverUrl: "", seasonLabel: "1", episodeNumber: episode,
+            episodeTitle: "Folge \(episode)", episodePath: "/anime/\(slug)/staffel-1/episode-\(episode)",
+            preferredLangKey: 1, positionMs: positionMs, durationMs: 1_400_000, updatedAt: updatedAt
+        )
+    }
+
+    func testWatchSyncNewerEpisodeFromPcWins() {
+        let phone = SyncState(
+            watched: (1...4).map { "/anime/solo-leveling/staffel-1/episode-\($0)" },
+            progress: [syncProgress("solo-leveling", 5, updatedAt: 1_000)]
+        )
+        let pc = SyncState(
+            watched: (1...6).map { "/anime/solo-leveling/staffel-1/episode-\($0)" },
+            progress: [syncProgress("solo-leveling", 7, updatedAt: 2_000)]
+        )
+        let merged = WatchSync.merge(phone, pc)
+        XCTAssertEqual(merged.progress.map(\.episodeNumber), [7])
+        XCTAssertEqual(Set(merged.watched), Set((1...6).map { "/anime/solo-leveling/staffel-1/episode-\($0)" }))
+    }
+
+    func testWatchSyncIsStableAndOrderIndependent() {
+        let a = SyncState(
+            watched: ["/anime/a/staffel-1/episode-1"],
+            progress: [syncProgress("a", 1, updatedAt: 10), syncProgress("b", 3, updatedAt: 30)],
+            watchlist: [SyncWatchlistItem(slug: "x", addedAt: 5), SyncWatchlistItem(slug: "y", addedAt: 0)],
+            watchlistRemoved: ["z": 7]
+        )
+        let b = SyncState(
+            watched: ["/anime/b/staffel-1/episode-2"],
+            progress: [syncProgress("a", 2, updatedAt: 20)],
+            progressRemoved: ["b": 25],
+            watchlist: [SyncWatchlistItem(slug: "z", addedAt: 3), SyncWatchlistItem(slug: "w", addedAt: 9)]
+        )
+        let ab = WatchSync.merge(a, b)
+        let ba = WatchSync.merge(b, a)
+        XCTAssertEqual(ab.watched, ba.watched)
+        XCTAssertEqual(ab.progress, ba.progress)
+        XCTAssertEqual(ab.progressRemoved, ba.progressRemoved)
+        XCTAssertEqual(ab.watchlistRemoved, ba.watchlistRemoved)
+        XCTAssertEqual(Set(ab.watchlist.map(\.slug)), Set(ba.watchlist.map(\.slug)))
+        XCTAssertEqual(ab.watchlist.map(\.slug), ["w", "x", "y"])
+        XCTAssertEqual(ab, WatchSync.merge(ab, b))
+        XCTAssertEqual(ab, WatchSync.merge(ab, ab))
+    }
+
+    func testWatchSyncWatchlistLastActionWins() {
+        let phone = SyncState(watchlistRemoved: ["frieren": 50])
+        XCTAssertTrue(WatchSync.merge(phone, SyncState(watchlist: [SyncWatchlistItem(slug: "frieren", addedAt: 10)])).watchlist.isEmpty)
+        XCTAssertEqual(
+            WatchSync.merge(phone, SyncState(watchlist: [SyncWatchlistItem(slug: "frieren", addedAt: 60)])).watchlist.map(\.slug),
+            ["frieren"]
+        )
+        let oldPhone = SyncState(watchlist: [SyncWatchlistItem(slug: "a"), SyncWatchlistItem(slug: "b")])
+        let oldPc = SyncState(watchlist: [SyncWatchlistItem(slug: "b"), SyncWatchlistItem(slug: "c")], watchlistRemoved: ["a": 1])
+        XCTAssertEqual(WatchSync.merge(oldPhone, oldPc).watchlist.map(\.slug), ["b", "c"])
+    }
+
+    func testWatchSyncRemovedFromContinueWatchingStaysRemoved() {
+        let iphone = SyncState(progressRemoved: ["one-piece": 100])
+        XCTAssertTrue(WatchSync.merge(iphone, SyncState(progress: [syncProgress("one-piece", 3, updatedAt: 90)])).progress.isEmpty)
+        XCTAssertEqual(
+            WatchSync.merge(iphone, SyncState(progress: [syncProgress("one-piece", 4, updatedAt: 110)])).progress.map(\.episodeNumber),
+            [4]
+        )
+    }
+
+    func testWatchSyncJsonToleratesMissingFieldsAndOldPaths() throws {
+        let json = """
+        {"watched":["/anime/stream/one-piece/staffel-1/episode-5", null, ""],
+         "progress":[{"animeSlug":"one-piece","episodePath":"/anime/stream/one-piece/staffel-1/episode-6","positionMs":5,"updatedAt":9},
+                     {"animeTitle":"ohne Slug"}],
+         "watchlist":[{"slug":"frieren"},{"title":"ohne Slug"}],
+         "watchlistRemoved":{"x":3}}
+        """
+        let state = try XCTUnwrap(WatchSync.fromJson(Data(json.utf8)))
+        XCTAssertEqual(state.watched, ["/anime/one-piece/staffel-1/episode-5"])
+        XCTAssertEqual(state.progress.map(\.episodePath), ["/anime/one-piece/staffel-1/episode-6"])
+        XCTAssertEqual(state.progress.first?.animeTitle, "")
+        XCTAssertEqual(state.watchlist.map(\.slug), ["frieren"])
+        XCTAssertEqual(state.watchlistRemoved, ["x": 3])
+        let roundTrip = try XCTUnwrap(WatchSync.toJson(state).flatMap { WatchSync.fromJson($0) })
+        XCTAssertEqual(roundTrip, state)
+    }
+
+    func testWatchSyncTwoDevicesEndUpEqual() {
+        var edits = 0
+        let phone = LocalStorage(store: InMemoryKeyValueStore())
+        phone.toggleWatchlist(AnimeCard(slug: "frieren", title: "Frieren", coverUrl: ""))
+        phone.saveWatchProgress(syncProgress("solo-leveling", 5, updatedAt: 1_000))
+
+        let pc = LocalStorage(store: InMemoryKeyValueStore())
+        pc.toggleWatchlist(AnimeCard(slug: "dune", title: "Dune", coverUrl: ""))
+        pc.saveWatchProgress(syncProgress("solo-leveling", 7, updatedAt: 2_000, positionMs: 1_300_000))
+
+        // Der Abgleich selbst darf keinen neuen Abgleich auslösen
+        let subscription = pc.localEdits.sink { edits += 1 }
+        let merged = pc.applySyncState(phone.exportSyncState())
+        subscription.cancel()
+        XCTAssertEqual(edits, 0)
+        XCTAssertEqual(pc.getProgressForAnime("solo-leveling")?.episodeNumber, 7)
+        XCTAssertTrue(pc.isEpisodeWatched("/anime/solo-leveling/staffel-1/episode-7"))
+        XCTAssertEqual(Set(pc.watchlist.map(\.slug)), ["frieren", "dune"])
+
+        let phoneAfter = phone.applySyncState(merged)
+        XCTAssertEqual(phoneAfter.watched, merged.watched)
+        XCTAssertEqual(phoneAfter.progress, merged.progress)
+        XCTAssertEqual(phone.getProgressForAnime("solo-leveling")?.episodeNumber, 7)
+
+        // Am iPhone entfernen und erneut abgleichen: auch am PC weg
+        phone.toggleWatchlist(AnimeCard(slug: "dune", title: "Dune", coverUrl: ""))
+        pc.applySyncState(phone.exportSyncState())
+        XCTAssertEqual(pc.watchlist.map(\.slug), ["frieren"])
+
+        // Aus "Weiterschauen" entfernt: kommt beim nächsten Abgleich nicht vom PC zurück
+        phone.removeFromContinueWatching("solo-leveling")
+        phone.applySyncState(pc.exportSyncState())
+        XCTAssertNil(phone.getProgressForAnime("solo-leveling"))
     }
 }

@@ -2,6 +2,7 @@ package de.aniworld.tv.cast
 
 import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.sync.WatchSync
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.aniworld.tv.platform.AppLog
@@ -24,9 +25,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 object CastServer {
 
     private const val TAG = "CastServer"
-    // 2 = Kopplung, 3 = Live-Sender per /play
-    private const val PROTOCOL_VERSION = 3
+    // 2 = Kopplung, 3 = Live-Sender per /play, 4 = Abgleich von Verlauf und Merkliste per /sync
+    private const val PROTOCOL_VERSION = 4
     private const val MAX_BODY_BYTES = 64 * 1024
+    // Der ganze Verlauf (alle gesehenen Folgen) passt nicht in 64 KB; nur gekoppelte Handys dürfen so viel senden
+    private const val MAX_SYNC_BODY_BYTES = 8 * 1024 * 1024
     private const val MAX_LINE_BYTES = 8 * 1024
 
     private var serverSocket: ServerSocket? = null
@@ -174,8 +177,18 @@ object CastServer {
                 }
             }
 
-            if (contentLength !in 0..MAX_BODY_BYTES) {
-                sendJson(out, 413, "Payload Too Large", errorJson("too_large"))
+            // Nur Suche und Kopplung sind offen; alles andere braucht ein gekoppeltes Handy
+            val isPublic = path.startsWith("/ping") || path.startsWith("/pair")
+            val isAuthorized = isPublic || CastPairing.isAuthorized(token)
+
+            // Große Anfragen (ganzer Verlauf) nur von gekoppelten Handys annehmen
+            val maxBody = if (isAuthorized && method == "POST" && path.startsWith("/sync")) MAX_SYNC_BODY_BYTES else MAX_BODY_BYTES
+            if (contentLength !in 0..maxBody) {
+                if (isAuthorized) {
+                    sendJson(out, 413, "Payload Too Large", errorJson("too_large"))
+                } else {
+                    sendJson(out, 401, "Unauthorized", errorJson("pairing_required"))
+                }
                 return
             }
 
@@ -192,9 +205,7 @@ object CastServer {
                 String(bytes, 0, readTotal, Charsets.UTF_8)
             } else ""
 
-            // Nur Suche und Kopplung sind offen; alles andere braucht ein gekoppeltes Handy
-            val isPublic = path.startsWith("/ping") || path.startsWith("/pair")
-            if (!isPublic && !CastPairing.isAuthorized(token)) {
+            if (!isAuthorized) {
                 sendJson(out, 401, "Unauthorized", errorJson("pairing_required"))
                 return
             }
@@ -322,6 +333,23 @@ object CastServer {
                         AppLog.e(TAG, "Fehler beim Verarbeiten von /play", e)
                         sendJson(out, 400, "Bad Request", errorJson("bad_request"))
                     }
+                }
+
+                method == "POST" && path.startsWith("/sync") -> {
+                    // Das Handy schickt seinen Stand; beide Stände werden zusammengeführt, hier gespeichert
+                    // und als Antwort zurückgeschickt, damit das Handy danach genau denselben Stand hat
+                    val remote = WatchSync.fromJson(body)
+                    if (remote == null) {
+                        sendJson(out, 400, "Bad Request", errorJson("bad_request"))
+                        return
+                    }
+                    val merged = LocalStorage.applySyncState(remote)
+                    AppLog.i(
+                        TAG,
+                        "Abgleich: ${merged.watched.size} gesehene Folgen, ${merged.progress.size} in Weiterschauen, " +
+                            "${merged.watchlist.size} auf der Merkliste"
+                    )
+                    sendJson(out, 200, "OK", WatchSync.toJson(merged))
                 }
 
                 method == "POST" && path.startsWith("/control") -> {

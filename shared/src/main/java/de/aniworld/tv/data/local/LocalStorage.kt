@@ -6,9 +6,16 @@ import de.aniworld.tv.data.model.AniWorldPaths
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.sync.SyncState
+import de.aniworld.tv.data.sync.SyncWatchlistItem
+import de.aniworld.tv.data.sync.WatchSync
 import de.aniworld.tv.platform.KeyValueStore
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object LocalStorage {
@@ -27,8 +34,29 @@ object LocalStorage {
     private const val KEY_M3U_FOLDER_NAME = "m3u_folder_name_v1"
     private const val KEY_FAVORITE_CHANNELS = "live_favorite_channels_v1"
     private const val KEY_LETTERBOXD_USERS = "letterboxd_users_v1"
+    // Für den Abgleich mit dem Sync-Gerät: wann ein Titel auf die Merkliste kam bzw. entfernt wurde
+    private const val KEY_WATCHLIST_ADDED = "watchlist_added_v1"
+    private const val KEY_WATCHLIST_REMOVED = "watchlist_removed_v1"
+    private const val KEY_PROGRESS_REMOVED = "progress_removed_v1"
 
     private val gson = Gson()
+    private val longMapType = object : TypeToken<Map<String, Long>>() {}.type
+
+    // Merkliste, Verlauf und gesehene Folgen werden vom Player, der Oberfläche und dem Abgleich
+    // (anderer Thread) geändert: Lesen-Ändern-Schreiben immer unter dieser Sperre
+    private val lock = Any()
+
+    private var watchlistAdded: Map<String, Long> = emptyMap()
+    private var watchlistRemoved: Map<String, Long> = emptyMap()
+    private var progressRemoved: Map<String, Long> = emptyMap()
+
+    private val _localEdits = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** Meldet Änderungen auf diesem Gerät (nicht die aus dem Abgleich), damit das Handy danach abgleicht. */
+    val localEdits: SharedFlow<Unit> = _localEdits.asSharedFlow()
+
+    private val _watchlistAdditions = MutableSharedFlow<AnimeCard>(extraBufferCapacity = 16)
+    /** Titel, die auf diesem Gerät auf die Merkliste gesetzt wurden – nicht die, die per Abgleich dazukamen. */
+    val watchlistAdditions: SharedFlow<AnimeCard> = _watchlistAdditions.asSharedFlow()
 
     @Volatile
     private var storeRef: KeyValueStore? = null
@@ -62,6 +90,9 @@ object LocalStorage {
         _progressFlow.value = readProgressList()
         _watchedEpisodesFlow.value = readWatchedEpisodes()
         migrateLegacyEpisodePaths()
+        watchlistAdded = readLongMap(KEY_WATCHLIST_ADDED)
+        watchlistRemoved = readLongMap(KEY_WATCHLIST_REMOVED)
+        progressRemoved = readLongMap(KEY_PROGRESS_REMOVED)
         _letterboxdUsersFlow.value = runCatching {
             gson.fromJson<List<String>>(prefs.getString(KEY_LETTERBOXD_USERS, "[]") ?: "[]", object : TypeToken<List<String>>() {}.type)
         }.getOrNull().orEmpty()
@@ -164,19 +195,38 @@ object LocalStorage {
     }
 
     fun toggleWatchlist(card: AnimeCard): Boolean {
-        val current = _watchlistFlow.value.toMutableList()
-        val clean = card.cleanSlug
-        val existingIdx = current.indexOfFirst { it.cleanSlug == clean }
-        val added = if (existingIdx >= 0) {
-            current.removeAt(existingIdx)
-            false
-        } else {
-            current.add(0, card.copy(slug = clean))
-            true
+        val added = synchronized(lock) {
+            val current = _watchlistFlow.value.toMutableList()
+            val clean = card.cleanSlug
+            val existingIdx = current.indexOfFirst { it.cleanSlug == clean }
+            val now = System.currentTimeMillis()
+            val added = if (existingIdx >= 0) {
+                current.removeAt(existingIdx)
+                saveWatchlistStamps(added = watchlistAdded - clean, removed = watchlistRemoved + (clean to now))
+                false
+            } else {
+                current.add(0, card.copy(slug = clean))
+                saveWatchlistStamps(added = watchlistAdded + (clean to now), removed = watchlistRemoved - clean)
+                true
+            }
+            prefs.putString(KEY_WATCHLIST, gson.toJson(current))
+            _watchlistFlow.value = current
+            added
         }
-        prefs.putString(KEY_WATCHLIST, gson.toJson(current))
-        _watchlistFlow.value = current
+        if (added) _watchlistAdditions.tryEmit(card.copy(slug = card.cleanSlug))
+        _localEdits.tryEmit(Unit)
         return added
+    }
+
+    private fun saveWatchlistStamps(added: Map<String, Long>, removed: Map<String, Long>) {
+        if (added != watchlistAdded) {
+            watchlistAdded = added
+            prefs.putString(KEY_WATCHLIST_ADDED, gson.toJson(added))
+        }
+        if (removed != watchlistRemoved) {
+            watchlistRemoved = removed
+            prefs.putString(KEY_WATCHLIST_REMOVED, gson.toJson(removed))
+        }
     }
 
     private fun readWatchlist(): List<AnimeCard> = runCatching {
@@ -189,17 +239,20 @@ object LocalStorage {
 
     fun saveWatchProgress(rawEntry: WatchProgressEntry) {
         val entry = rawEntry.withNormalizedPath()
-        val current = _progressFlow.value.toMutableList()
-        current.removeAll { it.animeSlug == entry.animeSlug }
-        current.add(0, entry)
-        val trimmed = current.take(40)
-        prefs.putString(KEY_PROGRESS, gson.toJson(trimmed))
-        _progressFlow.value = trimmed
+        synchronized(lock) {
+            val current = _progressFlow.value.toMutableList()
+            current.removeAll { it.animeSlug == entry.animeSlug }
+            current.add(0, entry)
+            val trimmed = current.take(WatchSync.MAX_PROGRESS)
+            prefs.putString(KEY_PROGRESS, gson.toJson(trimmed))
+            _progressFlow.value = trimmed
 
-        // Ab 85 % Fortschritt Folge automatisch als gesehen markieren
-        if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.85f) {
-            markEpisodeWatched(entry.episodePath)
+            // Ab 85 % Fortschritt Folge automatisch als gesehen markieren
+            if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.85f) {
+                markEpisodeWatched(entry.episodePath)
+            }
         }
+        _localEdits.tryEmit(Unit)
     }
 
     fun getProgressForAnime(slug: String): WatchProgressEntry? {
@@ -219,9 +272,14 @@ object LocalStorage {
 
     fun removeFromContinueWatching(slug: String) {
         val clean = cleanSlug(slug)
-        val updated = _progressFlow.value.filterNot { it.animeSlug == clean }
-        prefs.putString(KEY_PROGRESS, gson.toJson(updated))
-        _progressFlow.value = updated
+        synchronized(lock) {
+            val updated = _progressFlow.value.filterNot { it.animeSlug == clean }
+            prefs.putString(KEY_PROGRESS, gson.toJson(updated))
+            _progressFlow.value = updated
+            progressRemoved = progressRemoved + (clean to System.currentTimeMillis())
+            prefs.putString(KEY_PROGRESS_REMOVED, gson.toJson(progressRemoved))
+        }
+        _localEdits.tryEmit(Unit)
     }
 
     private fun readProgressList(): List<WatchProgressEntry> = runCatching {
@@ -233,11 +291,17 @@ object LocalStorage {
     // ------------------- Gesehene Folgen -------------------
 
     fun markEpisodeWatched(episodePath: String) {
-        val updated = _watchedEpisodesFlow.value.toMutableSet()
-        if (updated.add(AniWorldPaths.normalize(episodePath))) {
-            prefs.putStringSet(KEY_WATCHED_EPS, updated)
-            _watchedEpisodesFlow.value = updated
+        val changed = synchronized(lock) {
+            val updated = _watchedEpisodesFlow.value.toMutableSet()
+            if (updated.add(AniWorldPaths.normalize(episodePath))) {
+                prefs.putStringSet(KEY_WATCHED_EPS, updated)
+                _watchedEpisodesFlow.value = updated
+                true
+            } else {
+                false
+            }
         }
+        if (changed) _localEdits.tryEmit(Unit)
     }
 
     fun isEpisodeWatched(episodePath: String): Boolean =
@@ -245,6 +309,59 @@ object LocalStorage {
 
     private fun readWatchedEpisodes(): Set<String> =
         prefs.getStringSet(KEY_WATCHED_EPS, emptySet()).toSet()
+
+    // ------------------- Abgleich mit dem Sync-Gerät -------------------
+
+    /** Aktueller Stand für den Abgleich (gesehene Folgen, Weiterschauen, Merkliste). */
+    fun exportSyncState(): SyncState = synchronized(lock) {
+        SyncState(
+            watched = _watchedEpisodesFlow.value.toList(),
+            progress = _progressFlow.value,
+            progressRemoved = progressRemoved,
+            watchlist = _watchlistFlow.value.map { SyncWatchlistItem.from(it, watchlistAdded[it.cleanSlug] ?: 0L) },
+            watchlistRemoved = watchlistRemoved
+        )
+    }
+
+    /**
+     * Führt den Stand eines anderen Geräts mit dem eigenen zusammen und speichert das Ergebnis.
+     * Gibt den zusammengeführten Stand zurück (den bekommt das andere Gerät als Antwort).
+     */
+    fun applySyncState(remote: SyncState): SyncState = synchronized(lock) {
+        val merged = WatchSync.merge(exportSyncState(), remote)
+
+        val watched = merged.watched.toSet()
+        if (watched != _watchedEpisodesFlow.value) {
+            prefs.putStringSet(KEY_WATCHED_EPS, watched)
+            _watchedEpisodesFlow.value = watched
+        }
+
+        if (merged.progress != _progressFlow.value) {
+            prefs.putString(KEY_PROGRESS, gson.toJson(merged.progress))
+            _progressFlow.value = merged.progress
+        }
+        if (merged.progressRemoved != progressRemoved) {
+            progressRemoved = merged.progressRemoved
+            prefs.putString(KEY_PROGRESS_REMOVED, gson.toJson(progressRemoved))
+        }
+
+        // Wie beim Hinzufügen: auf der Merkliste steht immer der bereinigte Slug
+        val cards = merged.watchlist.map { item -> item.toCard().let { it.copy(slug = it.cleanSlug) } }
+        if (cards != _watchlistFlow.value) {
+            prefs.putString(KEY_WATCHLIST, gson.toJson(cards))
+            _watchlistFlow.value = cards
+        }
+        saveWatchlistStamps(
+            added = merged.watchlist.filter { it.addedAt > 0L }.associate { WatchSync.cleanSlug(it.slug) to it.addedAt },
+            removed = merged.watchlistRemoved
+        )
+        merged
+    }
+
+    private fun readLongMap(key: String): Map<String, Long> = runCatching {
+        val raw = prefs.getString(key, null) ?: return emptyMap()
+        gson.fromJson<Map<String, Long>>(raw, longMapType).orEmpty()
+    }.getOrDefault(emptyMap())
 
     // ------------------- Umstellung auf AniWorld v2 -------------------
 
