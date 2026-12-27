@@ -20,6 +20,7 @@ import java.util.concurrent.Executors
 class JsonFileStore(private val file: File) : KeyValueStore {
 
     private val lock = Any()
+    private val writeLock = Any()
     private val data: JsonObject = load()
     private val gson = GsonBuilder().setPrettyPrinting().create()
     private val writer = Executors.newSingleThreadExecutor { runnable ->
@@ -59,7 +60,8 @@ class JsonFileStore(private val file: File) : KeyValueStore {
         writer.execute { save() }
     }
 
-    private fun save() {
+    /** Nacheinander: [flush] beim Beenden und der Schreib-Thread nutzen dieselbe Zwischendatei. */
+    private fun save() = synchronized(writeLock) {
         val json = synchronized(lock) { gson.toJson(data) }
         runCatching {
             file.parentFile?.mkdirs()
@@ -67,6 +69,7 @@ class JsonFileStore(private val file: File) : KeyValueStore {
             tmp.writeText(json, Charsets.UTF_8)
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }.onFailure { AppLog.e("JsonFileStore", "Speichern von ${file.name} fehlgeschlagen", it) }
+        Unit
     }
 
     private fun load(): JsonObject = runCatching {

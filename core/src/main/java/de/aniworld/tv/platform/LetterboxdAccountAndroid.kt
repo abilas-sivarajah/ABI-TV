@@ -70,7 +70,7 @@ object LetterboxdAccountAndroid {
         prefs.edit().putString(KEY_USER, name).apply()
         CookieManager.getInstance().flush()
         _status.value = if (isListOwner) {
-            "Filme, die du auf die Watchlist setzt, kommen jetzt auch in „${LetterboxdLists.FeaturedList.NAME}“."
+            "Filme, die du auf die Merkliste setzt, kommen jetzt auch in „${LetterboxdLists.FeaturedList.NAME}“."
         } else {
             "Angemeldet. Nur ${LetterboxdLists.FeaturedList.OWNER} kann „${LetterboxdLists.FeaturedList.NAME}“ füllen."
         }

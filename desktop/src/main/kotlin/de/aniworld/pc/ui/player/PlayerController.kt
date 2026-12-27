@@ -24,11 +24,14 @@ import de.aniworld.tv.data.remote.KissAsianScraper
 import de.aniworld.tv.data.remote.LiveTvRepository
 import de.aniworld.tv.data.remote.SerienStreamScraper
 import de.aniworld.tv.data.remote.StreamResolver
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import de.aniworld.tv.platform.AppLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -39,8 +42,9 @@ import java.awt.Canvas
 import javax.swing.SwingUtilities
 
 /** Was der Player abspielen soll – vom Detailbildschirm, aus „Weiterschauen“, Live TV oder vom Handy. */
+/** Bewusst keine data class: Derselbe Titel, noch einmal vom Handy geschickt, ist ein neuer Auftrag. */
 sealed interface PlayRequest {
-    data class Episode(
+    class Episode(
         val animeSlug: String,
         val animeTitle: String,
         val coverUrl: String,
@@ -49,7 +53,7 @@ sealed interface PlayRequest {
         val preferredLangKey: Int
     ) : PlayRequest
 
-    data class Live(
+    class Live(
         val channelName: String,
         val streamUrl: String,
         val logoUrl: String,
@@ -90,6 +94,8 @@ class PlayerController(private val scope: CoroutineScope) {
     private var directStreamUrl: String? = null
     private var streamHeaders: Map<String, String> = emptyMap()
     private var liveRetryCount = 0
+    /** Seit wann der Sender (wieder) läuft; 0 = gerade nicht. */
+    private var liveRunningSince = 0L
 
     var isResolving by mutableStateOf(true)
         private set
@@ -172,7 +178,7 @@ class PlayerController(private val scope: CoroutineScope) {
         when (request) {
             is PlayRequest.Live -> {
                 // Läuft gerade eine Folge (z. B. per Handy umgeschaltet), deren Fortschritt vorher sichern
-                persistCurrentProgress()
+                leaveCurrentTitle("")
                 resolveJob?.cancel()
                 isLiveStream = !request.isVod
                 isDirectVod = request.isVod
@@ -200,6 +206,7 @@ class PlayerController(private val scope: CoroutineScope) {
             }
 
             is PlayRequest.Episode -> {
+                leaveCurrentTitle(request.animeSlug)
                 isDirectVod = false
                 animeSlug = request.animeSlug
                 animeTitle = request.animeTitle
@@ -352,6 +359,9 @@ class PlayerController(private val scope: CoroutineScope) {
     var titleDescription by mutableStateOf("")
         private set
     private var seasonsLoadedFor = ""
+    /** Im Abspann der letzten Folge im Voraus geladene nächste Staffel. */
+    private var upcomingSeason: SeasonLink? = null
+    private var upcomingEpisodes: List<EpisodeItem> = emptyList()
 
     private fun loadSeasonsIfNeeded() {
         if (isLiveStream || animeSlug.isBlank()) return
@@ -367,7 +377,7 @@ class PlayerController(private val scope: CoroutineScope) {
             titleDescription = ""
         }
         scope.launch {
-            val detail = runCatching { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
+            val detail = catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
             if (animeSlug != slug) return@launch
             if (needSeasons) {
                 seasons = detail.seasons
@@ -379,7 +389,7 @@ class PlayerController(private val scope: CoroutineScope) {
                 detail.episodes
             } else {
                 val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
-                runCatching { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
+                catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
             }
             if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
                 seasonEpisodes = episodes
@@ -403,6 +413,30 @@ class PlayerController(private val scope: CoroutineScope) {
         return seasons.drop(seasons.indexOf(current) + 1).firstOrNull { !it.isMovies }
     }
 
+    /**
+     * Erste Folge der nächsten Staffel, sobald die letzte Folge der laufenden fast zu Ende ist: Dann zeigt
+     * "Weiterschauen" gleich dorthin, und der Wechsel geht ohne Warten.
+     */
+    private fun prefetchNextSeason() {
+        if (durationMs <= 0L || currentPositionMs < durationMs * 0.9f || findNextEpisode() != null) return
+        val season = findNextSeason() ?: return
+        if (upcomingSeason == season) return
+        val slug = animeSlug
+        upcomingSeason = season
+        upcomingEpisodes = emptyList()
+        scope.launch {
+            val episodes = catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+            if (animeSlug != slug || upcomingSeason != season) return@launch
+            // Nicht geladen: beim nächsten Speichern nochmal versuchen
+            if (episodes.isEmpty()) upcomingSeason = null else upcomingEpisodes = episodes
+        }
+    }
+
+    /** Folgen der Staffel, falls sie schon im Voraus geladen sind; sonst jetzt laden. */
+    private suspend fun episodesOfNextSeason(season: SeasonLink): List<EpisodeItem> =
+        upcomingEpisodes.takeIf { upcomingSeason == season && it.isNotEmpty() }
+            ?: catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+
     /** Folgen einer Staffel laden (für die Staffelwahl im Player). */
     suspend fun fetchSeasonEpisodes(season: SeasonLink): List<EpisodeItem> =
         fetchDetailFor(animeSlug, season.path).episodes
@@ -418,7 +452,7 @@ class PlayerController(private val scope: CoroutineScope) {
     fun playNextSeason() {
         val next = findNextSeason() ?: return
         scope.launch {
-            val episodes = runCatching { fetchSeasonEpisodes(next) }.getOrDefault(emptyList())
+            val episodes = episodesOfNextSeason(next)
             episodes.firstOrNull()?.let { playEpisodeOf(it, episodes) }
         }
     }
@@ -503,7 +537,7 @@ class PlayerController(private val scope: CoroutineScope) {
         statusMessage = "Lade Folge ${episode.number} …"
 
         resolveJob = scope.launch {
-            val hosters = runCatching {
+            val hosters = catchingUnlessCancelled {
                 withContext(Dispatchers.IO) {
                     when {
                         // Nur das eindeutige Präfix: AniWorld-Pfade (/anime/stream/...) enthalten ebenfalls "/stream/"
@@ -517,6 +551,7 @@ class PlayerController(private val scope: CoroutineScope) {
                     }
                 }
             }.getOrDefault(emptyList())
+            ensureActive()
 
             if (hosters.isEmpty()) {
                 isResolving = false
@@ -548,7 +583,7 @@ class PlayerController(private val scope: CoroutineScope) {
         errorMessage = null
         statusMessage = "Starte …"
         resolveJob = scope.launch {
-            runCatching { StreamResolver.resolveHoster(hoster) }
+            catchingUnlessCancelled { StreamResolver.resolveHoster(hoster) }
                 .onSuccess { resolved ->
                     activeHoster = hoster
                     isResolving = false
@@ -570,7 +605,9 @@ class PlayerController(private val scope: CoroutineScope) {
         for (candidate in candidates) {
             if (candidate.redirectPath in failedHosterPaths) continue
             statusMessage = "Starte …"
-            val resolved = runCatching { StreamResolver.resolveHoster(candidate) }.getOrNull()
+            val resolved = catchingUnlessCancelled { StreamResolver.resolveHoster(candidate) }.getOrNull()
+            // Inzwischen etwas anderes gestartet: Abbruch nicht als kaputten Hoster werten
+            currentCoroutineContext().ensureActive()
             if (resolved != null) {
                 activeHoster = candidate
                 selectedLangKey = candidate.langKey
@@ -652,6 +689,7 @@ class PlayerController(private val scope: CoroutineScope) {
 
     private fun onFirstPicture() {
         if (!isStarting) return
+        liveRunningSince = System.currentTimeMillis()
         isStarting = false
         startWatchdog?.cancel()
         activeHoster?.let { recentlyFailed.remove(it.redirectPath) }
@@ -689,9 +727,13 @@ class PlayerController(private val scope: CoroutineScope) {
             return
         }
         LocalStorage.markEpisodeWatched(ep.path)
-        findNextEpisode()?.let { next ->
+        val next = findNextEpisode()
+        if (next != null) {
             currentPositionMs = 0L
             loadEpisodeAndPlay(next)
+        } else if (findNextSeason() != null) {
+            currentPositionMs = 0L
+            playNextSeason()
         }
     }
 
@@ -736,7 +778,17 @@ class PlayerController(private val scope: CoroutineScope) {
         playLive()
     }
 
+    /**
+     * Lief der Sender eine Weile, bekommt der nächste Aussetzer wieder alle Versuche. Bricht er dagegen
+     * jedes Mal gleich wieder ab, kommt nach dem letzten Versuch die Fehlermeldung statt einer Endlosschleife.
+     */
+    private fun resetRetriesAfterStableRun() {
+        if (liveRunningSince > 0L && System.currentTimeMillis() - liveRunningSince > LIVE_STABLE_MS) liveRetryCount = 0
+        liveRunningSince = 0L
+    }
+
     private fun handleLiveError(reason: String) {
+        resetRetriesAfterStableRun()
         // Kurze Aussetzer der Quelle selbst abfangen, statt sofort einen Fehler zu zeigen
         if (liveRetryCount < MAX_LIVE_RETRIES) {
             liveRetryCount++
@@ -755,6 +807,16 @@ class PlayerController(private val scope: CoroutineScope) {
 
     // ------------------- Fortschritt -------------------
 
+    /**
+     * Vor dem Wechsel auf einen anderen Titel: Fortschritt der laufenden Folge noch unter ihrem eigenen Titel
+     * sichern und sie dann vergessen, damit sie nicht unter dem neuen Titel gespeichert wird.
+     */
+    private fun leaveCurrentTitle(newSlug: String) {
+        // "Weiterschauen" kennt pro Serie nur eine Stelle – bei derselben Serie gilt die gerade vom Handy geschickte
+        if (newSlug.isBlank() || newSlug != animeSlug) persistCurrentProgress()
+        currentEpisode = null
+    }
+
     fun persistCurrentProgress() {
         if (isLiveStream || isDirectVod) return
         val ep = currentEpisode ?: return
@@ -762,6 +824,8 @@ class PlayerController(private val scope: CoroutineScope) {
         val dur = durationMs
         if (pos < 5_000L || dur <= 0L) return
 
+        prefetchNextSeason()
+        val nextSeason = findNextSeason()
         LocalStorage.saveWatchProgress(
             WatchProgressEntry(
                 animeSlug = animeSlug,
@@ -775,7 +839,9 @@ class PlayerController(private val scope: CoroutineScope) {
                 positionMs = pos,
                 durationMs = dur,
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            next = findNextEpisode() ?: upcomingEpisodes.firstOrNull()?.takeIf { nextSeason != null && upcomingSeason == nextSeason },
+            isLast = findNextEpisode() == null && nextSeason == null && currentSeason != null && !needsSeasonEpisodes()
         )
     }
 
@@ -788,6 +854,7 @@ class PlayerController(private val scope: CoroutineScope) {
         /** Kennzeichnet Live-Sender im Status für die Handy-Fernbedienung (wie auf dem TV). */
         const val LIVE_SEASON_LABEL = "LIVE"
         private const val MAX_LIVE_RETRIES = 3
+        private const val LIVE_STABLE_MS = 45_000L
         private const val START_TIMEOUT_MS = 15_000L
         private const val RECENT_FAILURE_MS = 30 * 60 * 1000L
 

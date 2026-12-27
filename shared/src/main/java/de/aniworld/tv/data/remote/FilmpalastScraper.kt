@@ -15,7 +15,6 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
@@ -28,8 +27,8 @@ object FilmpalastScraper {
     const val BASE_URL = "https://filmpalast.to"
     const val PREFIX = "filmpalast:"
 
-    private val detailCache = ConcurrentHashMap<String, AnimeDetail>()
-    private val categoryCache = ConcurrentHashMap<String, List<AnimeCard>>()
+    private val detailCache = TtlCache<AnimeDetail>()
+    private val categoryCache = TtlCache<List<AnimeCard>>()
 
     val CATEGORIES: List<Pair<String, String>> = listOf(
         "/movies/top" to "🔥 Top-Filme",
@@ -83,6 +82,8 @@ object FilmpalastScraper {
             .header("Accept-Language", "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7")
             .build()
         val html = HttpClient.okHttp.newCall(req).execute().use { res ->
+            // Fehlerseiten nicht als Film oder leere Liste auswerten
+            if (!res.isSuccessful) throw HttpStatusException(res.code, url)
             res.body?.string().orEmpty()
         }
         Jsoup.parse(html, BASE_URL)
@@ -239,7 +240,8 @@ object FilmpalastScraper {
             episodes = listOf(dummyEpisode)
         )
 
-        detailCache[path] = detail
+        // Ohne Cover war es keine Filmseite (z. B. Schutzseite): nicht festhalten
+        if (cover.isNotBlank()) detailCache[path] = detail
         return detail
     }
 

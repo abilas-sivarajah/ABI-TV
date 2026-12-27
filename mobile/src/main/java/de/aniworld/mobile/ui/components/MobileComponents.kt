@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -48,6 +49,7 @@ import de.aniworld.mobile.ui.theme.TextMuted
 import de.aniworld.mobile.ui.theme.TextPrimary
 import de.aniworld.mobile.ui.theme.TextSecondary
 import de.aniworld.tv.data.model.AnimeCard
+import de.aniworld.tv.data.model.episodeLabel
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
 
@@ -132,11 +134,17 @@ fun MobileAnimeCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(4.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(AccentBlue)
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(AccentBlue),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text("★", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    Icon(
+                        imageVector = Icons.Default.Star,
+                        contentDescription = "Auf der Merkliste",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
             }
         }
@@ -213,10 +221,10 @@ fun MobileContinueCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            val isFilm = entry.seasonLabel.equals("Film", true) || entry.seasonLabel.equals("Filme", true)
-            val sText = if (isFilm) "Film" else "S${entry.seasonLabel} E${entry.episodeNumber}"
             Text(
-                text = "$sText • ${entry.episodeTitle}",
+                text = listOf(episodeLabel(entry.seasonLabel, entry.episodeNumber), entry.episodeTitle)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • "),
                 color = TextSecondary,
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -224,13 +232,16 @@ fun MobileContinueCard(
             )
 
             LinearProgressIndicator(
-                progress = { entry.progressFraction.coerceIn(0.05f, 1f) },
+                // Angefangen: mindestens ein sichtbarer Anfang; am Beginn der nächsten Folge leer
+                progress = { if (entry.positionMs > 0L) entry.progressFraction.coerceIn(0.05f, 1f) else 0f },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(3.dp)
                     .clip(RoundedCornerShape(2.dp)),
                 color = AccentCyan,
-                trackColor = Color.White.copy(alpha = 0.15f)
+                trackColor = Color.White.copy(alpha = 0.15f),
+                gapSize = 0.dp,
+                drawStopIndicator = {}
             )
         }
     }

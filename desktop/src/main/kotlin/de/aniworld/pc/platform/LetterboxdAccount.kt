@@ -178,7 +178,7 @@ object LetterboxdAccount {
                     AppLog.i(TAG, "Bei Letterboxd angemeldet als $name")
                     _username.value = name
                     _status.value = if (isListOwner) {
-                        "Filme, die du auf die Watchlist setzt, kommen jetzt auch in „${FeaturedList.NAME}“."
+                        "Filme, die du auf die Merkliste setzt, kommen jetzt auch in „${FeaturedList.NAME}“."
                     } else {
                         "Angemeldet. Nur ${FeaturedList.OWNER} kann „${FeaturedList.NAME}“ füllen."
                     }

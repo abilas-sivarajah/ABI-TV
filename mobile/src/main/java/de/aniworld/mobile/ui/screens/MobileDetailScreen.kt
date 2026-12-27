@@ -34,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,11 +70,15 @@ import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
+import de.aniworld.tv.data.model.shownSeason
 import de.aniworld.tv.data.remote.AniWorldScraper
 import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
 import de.aniworld.tv.data.remote.KissAsianScraper
 import de.aniworld.tv.data.remote.SerienStreamScraper
+import de.aniworld.tv.data.remote.TitlePreview
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import kotlinx.coroutines.launch
 
 @Composable
@@ -88,6 +94,7 @@ fun MobileDetailScreen(
     var selectedSeasonPath by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var retryKey by remember { mutableStateOf(0) }
 
     val scope = rememberCoroutineScope()
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
@@ -95,14 +102,22 @@ fun MobileDetailScreen(
     val isBookmarked = remember(watchlist, animeSlug) { LocalStorage.isInWatchlist(animeSlug) }
     val progressList by LocalStorage.progressFlow.collectAsState()
     val watchedEpisodes by LocalStorage.watchedEpisodesFlow.collectAsState()
-    val savedProgress = remember(progressList, animeSlug) { LocalStorage.getProgressForAnime(animeSlug) }
+    val savedEntry = remember(progressList, animeSlug) { LocalStorage.getProgressForAnime(animeSlug) }
+    // Ist die gespeicherte Folge zu Ende geschaut, geht es mit der nächsten weiter
+    var resumeEntry by remember(savedEntry) { mutableStateOf(savedEntry?.takeIf { it.canContinue }) }
+    LaunchedEffect(savedEntry) {
+        if (savedEntry != null && savedEntry.isFinished) {
+            resumeEntry = TitlePreview.continueEntry(savedEntry).takeIf { it.canContinue }
+        }
+    }
+    val savedProgress = resumeEntry
     // Die Sprache wird im Player gewählt und gemerkt; nach der Rückkehr gilt die neue
     val selectedLanguage = remember(progressList) { LocalStorage.preferredLanguage }
 
-    LaunchedEffect(animeSlug, selectedSeasonPath) {
+    LaunchedEffect(animeSlug, selectedSeasonPath, retryKey) {
         isLoading = true
         errorMsg = null
-        runCatching {
+        catchingUnlessCancelled {
             // Gleiche Reihenfolge wie auf dem TV: HD-Filme, dann S.to, sonst AniWorld
             if (FilmpalastScraper.isFilmpalastSlug(animeSlug)) {
                 FilmpalastScraper.fetchDetail(animeSlug)
@@ -119,7 +134,7 @@ fun MobileDetailScreen(
             detail = fetched
             isLoading = false
         }.onFailure { err ->
-            errorMsg = err.message ?: "Fehler beim Laden"
+            errorMsg = loadErrorMessage(err)
             isLoading = false
         }
     }
@@ -131,20 +146,53 @@ fun MobileDetailScreen(
     ) {
         val currentDetail = detail
 
-        if (isLoading && currentDetail == null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        if (currentDetail == null) {
+            // Noch nichts geladen (oder offline): Zurück-Pfeil und "Erneut versuchen" müssen trotzdem da sein
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 32.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (initialTitle.isNotBlank()) {
+                    Text(
+                        text = initialTitle,
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
+                if (isLoading) {
                     CircularProgressIndicator(color = AccentCyan)
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(text = "Lade Details...", color = TextSecondary, fontSize = 14.sp)
+                } else {
+                    Text(
+                        text = errorMsg ?: "Laden fehlgeschlagen.",
+                        color = TextSecondary,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = { retryKey++ },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF050811)),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Erneut versuchen", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
-            return@Box
-        }
-
-        if (currentDetail == null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(text = errorMsg ?: "Fehler beim Laden", color = TextPrimary)
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .padding(8.dp)
+            ) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "Zurück", tint = TextPrimary)
             }
             return@Box
         }
@@ -364,14 +412,16 @@ fun MobileDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(currentDetail.seasons, key = { it.path }) { season ->
-                                val isSelected = currentDetail.currentSeasonPath.endsWith(season.path) ||
-                                    (selectedSeasonPath == null && season == currentDetail.seasons.firstOrNull { !it.isMovies })
+                                val isSelected = season == currentDetail.shownSeason
                                 val label = if (season.isMovies) "Filme" else "Staffel ${season.label}"
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (isSelected) AccentCyan else BgElevated)
-                                        .clickable { selectedSeasonPath = season.path }
+                                        .clickable {
+                                            selectedSeasonPath = season.path
+                                            retryKey++
+                                        }
                                         .padding(horizontal = 14.dp, vertical = 8.dp)
                                 ) {
                                     Text(
@@ -403,8 +453,30 @@ fun MobileDetailScreen(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
+                    // Andere Staffel lädt gerade
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            color = AccentCyan,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+                // Andere Staffel ließ sich nicht laden: Die Folgen darunter sind noch die der bisherigen
+                errorMsg?.let { message ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(text = "⚠️ $message", color = TextSecondary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { retryKey++ }) {
+                            Text("Erneut versuchen", color = AccentCyan, fontSize = 13.sp)
+                        }
+                    }
+                }
             }
 
             items(currentDetail.episodes, key = { it.path }) { ep ->

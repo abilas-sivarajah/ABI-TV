@@ -171,7 +171,9 @@ object WatchSync {
         candidate.updatedAt != current.updatedAt -> candidate.updatedAt > current.updatedAt
         // Gleicher Zeitpunkt: fest nach Folge und Stelle entscheiden, damit beide Geräte dasselbe wählen
         candidate.episodePath != current.episodePath -> candidate.episodePath > current.episodePath
-        else -> candidate.positionMs > current.positionMs
+        candidate.positionMs != current.positionMs -> candidate.positionMs > current.positionMs
+        // "Keine weitere Folge" kennt vielleicht nur eines der Geräte
+        else -> candidate.completed && !current.completed
     }
 
     private fun mergeRemoved(a: Map<String, Long>, b: Map<String, Long>): Map<String, Long> {

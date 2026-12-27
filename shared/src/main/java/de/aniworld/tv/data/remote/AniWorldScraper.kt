@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 object AniWorldScraper {
 
-    private val detailCache = ConcurrentHashMap<String, AnimeDetail>()
+    private val detailCache = TtlCache<AnimeDetail>()
     private val coverCache = ConcurrentHashMap<String, String>()
 
     val GENRE_CATEGORIES: List<Pair<String, String>> = listOf(
@@ -195,7 +195,7 @@ object AniWorldScraper {
             coverCache[cleanSlug] = coverUrl
 
             val title = extractCardTitle(a, img, cleanSlug)
-            val genre = a.selectFirst(".v2-poster__sub")?.text()?.trim()
+            val genre = a.selectFirst(".v2-poster__sub, .v2-row__meta")?.text()?.trim()
                 ?: a.selectFirst("small")?.text()?.trim()
                 ?: ""
 
@@ -244,6 +244,11 @@ object AniWorldScraper {
             val text = clone.text().trim()
             if (text.isNotBlank()) return text
         }
+
+        // Listenzeilen der Startseite (z. B. "Neu"): Titel in einem eigenen Feld, das Bild hat keinen Alternativtext
+        val rowTitle = a.selectFirst(".v2-row__title")?.clone()?.apply { select(".visually-hidden").remove() }
+            ?.text()?.trim().orEmpty()
+        if (rowTitle.isNotBlank()) return rowTitle
 
         val h3 = a.selectFirst("h3")?.text()?.trim().orEmpty()
         if (h3.isNotBlank()) return h3

@@ -16,6 +16,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,13 +37,20 @@ import de.aniworld.pc.ui.screens.HomeUiState
 import de.aniworld.pc.ui.theme.BgElevated
 import de.aniworld.pc.ui.theme.TextSecondary
 import de.aniworld.pc.update.UpdateManager
+import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.CatalogSection
 import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
+import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.tv.data.remote.AniWorldScraper
+import de.aniworld.tv.data.remote.TitlePreview
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import de.aniworld.tv.data.update.AppRelease
 import de.aniworld.tv.data.update.UpdateCheckResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /** Navigation der PC-App: Start, Details und Player – wie MainActivity + PlayerActivity auf dem TV. */
 @Composable
@@ -61,9 +69,9 @@ fun DesktopApp(chromium: ChromiumStreamExtractor) {
     LaunchedEffect(reloadKey) {
         isLoadingHome = true
         homeError = null
-        runCatching { AniWorldScraper.fetchHomeCatalog() }
+        catchingUnlessCancelled { AniWorldScraper.fetchHomeCatalog() }
             .onSuccess { homeSections = it }
-            .onFailure { homeError = it.message ?: "Netzwerkfehler" }
+            .onFailure { homeError = loadErrorMessage(it) }
         isLoadingHome = false
     }
 
@@ -94,12 +102,34 @@ fun DesktopApp(chromium: ChromiumStreamExtractor) {
             )
         }
         PcCastManager.onLiveCommand = { name, url, logo, headers ->
-            playRequest = PlayRequest.Live(name, url, logo, headers)
+            // Filme und Folgen aus IPTV-Listen auch vom Handy aus mit Zeitleiste
+            playRequest = PlayRequest.Live(name, url, logo, headers, isVod = de.aniworld.tv.data.remote.LiveTvTree.isVod(url))
         }
         onDispose {
             PcCastManager.onPlayCommand = null
             PcCastManager.onLiveCommand = null
         }
+    }
+
+    val scope = rememberCoroutineScope()
+    var resumeJob by remember { mutableStateOf<Job?>(null) }
+    fun playEntry(entry: WatchProgressEntry) {
+        val ep = EpisodeItem(
+            number = entry.episodeNumber,
+            seasonLabel = entry.seasonLabel,
+            path = entry.episodePath,
+            titleDe = entry.episodeTitle,
+            titleEn = "",
+            languages = listOfNotNull(LanguageOption.fromKey(entry.preferredLangKey))
+        )
+        playRequest = PlayRequest.Episode(
+            animeSlug = entry.animeSlug,
+            animeTitle = entry.animeTitle,
+            coverUrl = entry.coverUrl,
+            episode = ep,
+            seasonEpisodes = listOf(ep),
+            preferredLangKey = entry.preferredLangKey
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -124,22 +154,24 @@ fun DesktopApp(chromium: ChromiumStreamExtractor) {
                     onRetry = { reloadKey++ },
                     onOpenAnime = { card -> detailStack = detailStack + card },
                     onResumeWatch = { entry ->
-                        val ep = EpisodeItem(
-                            number = entry.episodeNumber,
-                            seasonLabel = entry.seasonLabel,
-                            path = entry.episodePath,
-                            titleDe = entry.episodeTitle,
-                            titleEn = "",
-                            languages = listOfNotNull(LanguageOption.fromKey(entry.preferredLangKey))
-                        )
-                        playRequest = PlayRequest.Episode(
-                            animeSlug = entry.animeSlug,
-                            animeTitle = entry.animeTitle,
-                            coverUrl = entry.coverUrl,
-                            episode = ep,
-                            seasonEpisodes = listOf(ep),
-                            preferredLangKey = entry.preferredLangKey
-                        )
+                        // Ist die gespeicherte Folge zu Ende geschaut, startet die nächste;
+                        // gibt es keine mehr, öffnet sich die Detailseite
+                        if (!entry.isFinished) {
+                            playEntry(entry)
+                        } else if (resumeJob?.isActive != true) {
+                            resumeJob = scope.launch {
+                                val target = TitlePreview.continueEntry(entry)
+                                // Inzwischen läuft oder zeigt das Fenster etwas anderes
+                                if (playRequest != null || detailStack.isNotEmpty()) return@launch
+                                if (target.completed) {
+                                    LocalStorage.markCompleted(entry)
+                                    detailStack = detailStack +
+                                        AnimeCard(slug = entry.animeSlug, title = entry.animeTitle, coverUrl = entry.coverUrl)
+                                } else {
+                                    playEntry(target)
+                                }
+                            }
+                        }
                     },
                     onPlayLiveChannel = { channel ->
                         playRequest = PlayRequest.Live(

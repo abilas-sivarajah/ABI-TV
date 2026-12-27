@@ -1,6 +1,7 @@
 package de.aniworld.tv
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -11,7 +12,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.CatalogSection
@@ -19,6 +22,9 @@ import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.tv.data.remote.AniWorldScraper
+import de.aniworld.tv.data.remote.TitlePreview
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import de.aniworld.tv.data.update.AppRelease
 import de.aniworld.tv.data.update.UpdateCheckResult
 import de.aniworld.tv.data.update.UpdateManager
@@ -30,6 +36,7 @@ import de.aniworld.tv.ui.screens.DetailScreen
 import de.aniworld.tv.ui.screens.HomeScreen
 import de.aniworld.tv.ui.screens.HomeUiState
 import de.aniworld.tv.ui.theme.AniWorldTvTheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -39,6 +46,7 @@ class MainActivity : ComponentActivity() {
     private var homeSections by mutableStateOf<List<CatalogSection>>(emptyList())
     private var isLoadingHome by mutableStateOf(true)
     private var homeError by mutableStateOf<String?>(null)
+    private var resumeJob: Job? = null
     private var availableRelease by mutableStateOf<AppRelease?>(null)
     private var showIntro by mutableStateOf(true)
 
@@ -141,13 +149,13 @@ class MainActivity : ComponentActivity() {
         isLoadingHome = true
         homeError = null
         lifecycleScope.launch {
-            runCatching {
+            catchingUnlessCancelled {
                 AniWorldScraper.fetchHomeCatalog()
             }.onSuccess { sections ->
                 homeSections = sections
                 isLoadingHome = false
             }.onFailure { err ->
-                homeError = err.message ?: "Netzwerkfehler"
+                homeError = loadErrorMessage(err)
                 isLoadingHome = false
             }
         }
@@ -172,7 +180,32 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    /**
+     * "Weiterschauen": Ist die gespeicherte Folge zu Ende geschaut, startet die nächste. Gibt es keine mehr,
+     * öffnet sich die Detailseite.
+     */
     private fun resumeFromProgress(entry: WatchProgressEntry) {
+        if (!entry.isFinished) {
+            playEntry(entry)
+            return
+        }
+        if (resumeJob?.isActive == true) return
+        val openDetails = detailStack
+        resumeJob = lifecycleScope.launch {
+            val target = TitlePreview.continueEntry(entry)
+            // Inzwischen die App verlassen oder einen anderen Titel geöffnet: nichts mehr starten
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || detailStack != openDetails) return@launch
+            if (target.completed) {
+                LocalStorage.markCompleted(entry)
+                Toast.makeText(this@MainActivity, "Noch keine weitere Folge verfügbar", Toast.LENGTH_SHORT).show()
+                detailStack = detailStack + AnimeCard(slug = entry.animeSlug, title = entry.animeTitle, coverUrl = entry.coverUrl)
+            } else {
+                playEntry(target)
+            }
+        }
+    }
+
+    private fun playEntry(entry: WatchProgressEntry) {
         val ep = EpisodeItem(
             number = entry.episodeNumber,
             seasonLabel = entry.seasonLabel,

@@ -31,6 +31,7 @@ object CastServer {
     // Der ganze Verlauf (alle gesehenen Folgen) passt nicht in 64 KB; nur gekoppelte Handys dürfen so viel senden
     private const val MAX_SYNC_BODY_BYTES = 8 * 1024 * 1024
     private const val MAX_LINE_BYTES = 8 * 1024
+    private const val MAX_DISCARD_MS = 5_000L
 
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
@@ -189,6 +190,7 @@ object CastServer {
                 } else {
                     sendJson(out, 401, "Unauthorized", errorJson("pairing_required"))
                 }
+                discardBody(s, input, contentLength)
                 return
             }
 
@@ -371,6 +373,25 @@ object CastServer {
                 else -> {
                     sendResponse(out, 404, "Not Found", "text/plain", "Endpoint not found")
                 }
+            }
+        }
+    }
+
+    /**
+     * Abgelehnte Anfrage noch zu Ende empfangen (und wegwerfen): Schließt der Server, während das Handy noch
+     * sendet, bricht die Verbindung ab und das Handy sieht statt der Antwort nur einen Netzwerkfehler.
+     */
+    private fun discardBody(socket: Socket, input: InputStream, contentLength: Int) {
+        runCatching {
+            socket.shutdownOutput()
+            socket.soTimeout = 1000
+            val deadline = System.currentTimeMillis() + MAX_DISCARD_MS
+            val buffer = ByteArray(16 * 1024)
+            var left = contentLength.coerceIn(0, MAX_SYNC_BODY_BYTES)
+            while (left > 0 && System.currentTimeMillis() < deadline) {
+                val read = input.read(buffer, 0, minOf(buffer.size, left))
+                if (read == -1) break
+                left -= read
             }
         }
     }

@@ -5,6 +5,8 @@ import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
+import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.model.nextAfter
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -19,7 +21,10 @@ object TitlePreview {
     /** So lange bleibt ein Vorschlag stehen, bevor das Titelbild weiterblättert. */
     const val HERO_ROTATE_MS = 9_000L
 
-    private val detailCache = ConcurrentHashMap<String, AnimeDetail>()
+    /** Wartezeiten vor den Ladeversuchen der Startseiten-Reihen (der erste sofort). */
+    val START_RETRY_DELAYS_MS = listOf(0L, 10_000L, 30_000L)
+
+    private val detailCache = TtlCache<AnimeDetail>()
     private val artworkCache = ConcurrentHashMap<String, TmdbArtwork.Artwork>()
 
     sealed interface PlayTarget {
@@ -32,17 +37,45 @@ object TitlePreview {
     fun cachedArtwork(slug: String): TmdbArtwork.Artwork? = artworkCache[slug]
 
     /** Dieselbe Quelle wie die Detailseite, je nach Anbieter des Titels. Null bei Netzwerkfehlern. */
-    suspend fun loadDetail(slug: String): AnimeDetail? {
-        detailCache[slug]?.let { return it }
-        return runCatching {
+    suspend fun loadDetail(slug: String, seasonPath: String? = null): AnimeDetail? {
+        val key = if (seasonPath == null) slug else "$slug|$seasonPath"
+        detailCache[key]?.let { return it }
+        return catchingUnlessCancelled {
             when {
                 FilmpalastScraper.isFilmpalastSlug(slug) -> FilmpalastScraper.fetchDetail(slug)
-                HdFilmeScraper.isHdFilmeSlug(slug) -> HdFilmeScraper.fetchDetail(slug)
-                SerienStreamScraper.isStoSlug(slug) -> SerienStreamScraper.fetchDetail(slug)
-                KissAsianScraper.isKissAsianSlug(slug) -> KissAsianScraper.fetchDetail(slug)
-                else -> AniWorldScraper.fetchAnimeDetail(slug)
+                HdFilmeScraper.isHdFilmeSlug(slug) -> HdFilmeScraper.fetchDetail(slug, seasonPath)
+                SerienStreamScraper.isStoSlug(slug) -> SerienStreamScraper.fetchDetail(slug, seasonPath)
+                KissAsianScraper.isKissAsianSlug(slug) -> KissAsianScraper.fetchDetail(slug, seasonPath)
+                else -> AniWorldScraper.fetchAnimeDetail(slug, seasonPath)
             }
-        }.getOrNull()?.also { detailCache[slug] = it }
+        }.getOrNull()?.also { detailCache[key] = it }
+    }
+
+    /**
+     * Stelle, an der es wirklich weitergeht: Ist die gespeicherte Folge zu Ende geschaut, der Anfang der
+     * nächsten (auch in der nächsten Staffel). Gibt es keine mehr, kommt der Eintrag mit
+     * [WatchProgressEntry.completed] zurück. Filme, angefangene Folgen und Einträge, zu denen gerade
+     * nichts geladen werden kann, bleiben unverändert.
+     */
+    suspend fun continueEntry(
+        entry: WatchProgressEntry,
+        load: suspend (slug: String, seasonPath: String?) -> AnimeDetail? = ::loadDetail
+    ): WatchProgressEntry {
+        if (!entry.isFinished || entry.isFilm) return entry
+        val slug = entry.animeSlug
+        val detail = load(slug, null) ?: return entry
+        val episodes = if (detail.episodes.any { it.path == entry.episodePath }) {
+            detail.episodes
+        } else {
+            val season = detail.seasons.firstOrNull { it.label == entry.seasonLabel } ?: return entry
+            load(slug, season.path)?.episodes ?: return entry
+        }
+        val index = episodes.indexOfFirst { it.path == entry.episodePath }
+        if (index < 0) return entry
+        episodes.getOrNull(index + 1)?.let { return entry.movedTo(it) }
+        val nextSeason = detail.seasons.nextAfter(entry.seasonLabel) ?: return entry.copy(completed = true)
+        val first = load(slug, nextSeason.path)?.episodes?.firstOrNull() ?: return entry
+        return entry.movedTo(first)
     }
 
     /**
@@ -171,8 +204,12 @@ object TitlePreview {
         return PlayTarget.Ready(detail, episode, language)
     }
 
-    private fun pickEpisode(slug: String, detail: AnimeDetail, language: LanguageOption): EpisodeItem? {
-        val progress = LocalStorage.getProgressForAnime(slug) ?: return detail.episodes.firstOrNull()
+    /** Die Folge, mit der es weitergeht; ohne gespeicherte Stelle (oder wenn alles gesehen ist) die erste. */
+    suspend fun pickEpisode(slug: String, detail: AnimeDetail, language: LanguageOption): EpisodeItem? {
+        val progress = LocalStorage.getProgressForAnime(slug)
+            ?.let { continueEntry(it) }
+            ?.takeIf { it.canContinue }
+            ?: return detail.episodes.firstOrNull()
         return detail.episodes.firstOrNull { it.path == progress.episodePath } ?: EpisodeItem(
             number = progress.episodeNumber,
             seasonLabel = progress.seasonLabel,

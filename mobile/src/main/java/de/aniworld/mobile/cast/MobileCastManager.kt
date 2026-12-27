@@ -22,6 +22,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,6 +84,9 @@ object MobileCastManager {
     private const val KEY_LAST_ID = "last_tv_id"
     private const val KEY_LAST_PROTOCOL = "last_tv_protocol"
     private const val KEY_TOKEN_PREFIX = "token_"
+
+    /** So viele unbeantwortete Statusabfragen, bis die Mini-Fernbedienung verschwindet. */
+    private const val STATUS_MAX_FAILURES = 4
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jsonType = "application/json".toMediaType()
@@ -148,20 +153,12 @@ object MobileCastManager {
         searchJob?.cancel()
         _isSearching.value = true
 
-        try {
-            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            multicastLock = wifi?.createMulticastLock("AniWorldMobileNsd")?.apply {
-                setReferenceCounted(true)
-                acquire()
-            }
-        } catch (_: Exception) {}
+        acquireMulticastLock(context)
 
         searchJob = scope.launch {
             // 1. Gespeichertes Gerät vorab anpingen
             val saved = _connectedDevice.value
-            if (saved != null) {
-                checkHttpDevice(saved.hostAddress, saved.port)
-            }
+            val savedAnswers = saved == null || isAtSavedAddress(saved)
 
             // 2. Paralleler UDP-Broadcast auf alle Schnittstellen
             launch { sendUdpBroadcasts() }
@@ -171,7 +168,14 @@ object MobileCastManager {
 
             // Nach 8 Sekunden Suche beenden
             delay(8000L)
+            // Der Router hat dem Fernseher eine neue Adresse gegeben: Verbindung dorthin mitnehmen
+            if (saved != null && !savedAnswers) {
+                _discoveredDevices.value
+                    .firstOrNull { saved.tvId.isNotEmpty() && it.tvId == saved.tvId && it.id != saved.id }
+                    ?.let { moveConnection(saved, it) }
+            }
             _isSearching.value = false
+            releaseMulticastLock()
 
             // Automatisch nur mit einem bereits gekoppelten TV verbinden, nie ungefragt eine Kopplung starten
             if (autoConnect && _connectedDevice.value == null) {
@@ -183,10 +187,26 @@ object MobileCastManager {
     fun stopDiscovery() {
         _isSearching.value = false
         searchJob?.cancel()
+        releaseMulticastLock()
+    }
+
+    /** Es gibt nur eine Sperre: Mehrfaches Suchen hielte sonst jedes Mal eine weitere und kostete Akku. */
+    @Synchronized
+    private fun acquireMulticastLock(context: Context) {
         try {
-            if (multicastLock?.isHeld == true) multicastLock?.release()
+            val lock = multicastLock ?: (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.createMulticastLock("AniWorldMobileNsd")
+                ?.apply { setReferenceCounted(false) }
+                ?.also { multicastLock = it }
+            lock?.acquire()
         } catch (_: Exception) {}
-        multicastLock = null
+    }
+
+    @Synchronized
+    private fun releaseMulticastLock() {
+        try {
+            multicastLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Exception) {}
     }
 
     /**
@@ -330,6 +350,8 @@ object MobileCastManager {
             return@withContext false
         }
 
+        device = locate(device)
+
         if (device.protocol < PROTOCOL_LIVE_TV) {
             // Gespeicherte Version kann veraltet sein, falls der TV inzwischen aktualisiert wurde
             val fresh = probe(device)
@@ -373,7 +395,7 @@ object MobileCastManager {
             }
         } catch (e: Exception) {
             Log.e(TAG, "playLiveOnTv fehlgeschlagen", e)
-            toast("Fehler beim Senden an den TV: ${e.message}")
+            toast(unreachableText(device))
             false
         }
     }
@@ -399,6 +421,7 @@ object MobileCastManager {
 
         if (device == null) {
             // Schnelle Notfallsuche
+            toast("Suche Fernseher …")
             scanLocalSubnet()
             device = _discoveredDevices.value.firstOrNull { isUsable(it) }
         }
@@ -408,8 +431,7 @@ object MobileCastManager {
             return@withContext false
         }
         if (_connectedDevice.value?.id != device.id) finishConnect(device)
-
-        toast("Wird auf ${device.name} abgespielt...")
+        device = locate(device)
 
         try {
             val payload = JsonObject().apply {
@@ -433,6 +455,7 @@ object MobileCastManager {
             httpClient.newCall(req).execute().use { res ->
                 when {
                     res.isSuccessful -> {
+                        toast("Wird auf ${device.name} abgespielt")
                         startStatusPolling(device)
                         true
                     }
@@ -440,15 +463,20 @@ object MobileCastManager {
                         onUnauthorized(device)
                         false
                     }
-                    else -> false
+                    else -> {
+                        toast("${device.name} konnte den Titel nicht starten (${res.code}).")
+                        false
+                    }
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "playOnTv fehlgeschlagen", e)
-            toast("Fehler beim Senden an den TV: ${e.message}")
+            toast(unreachableText(device))
             false
         }
     }
+
+    private fun unreachableText(device: CastDevice) = "${device.name} antwortet nicht. Ist ABI TV dort geöffnet?"
 
     /**
      * Steuerung: "play", "pause", "toggle", "seek", "seek_by".
@@ -473,7 +501,33 @@ object MobileCastManager {
         }
     }
 
-    private fun finishConnect(device: CastDevice) {
+    /** Antwortet unter der gespeicherten Adresse noch genau dieses Gerät (und kein anderes)? */
+    private fun isAtSavedAddress(device: CastDevice): Boolean {
+        val answer = probe(device) ?: return false
+        addDiscovered(answer)
+        return device.tvId.isEmpty() || answer.tvId == device.tvId
+    }
+
+    /**
+     * Verbundenes Gerät mit aktueller Adresse: Antwortet es nicht mehr, wird es an seiner Kennung im WLAN
+     * gesucht. Ohne Fund bleibt es beim bisherigen, dann meldet das Senden den Fehler.
+     */
+    private suspend fun locate(device: CastDevice): CastDevice {
+        if (device.tvId.isEmpty() || isAtSavedAddress(device)) return device
+        // Die Suche dauert einige Sekunden: sagen, was passiert
+        toast("Suche ${device.name} …", long = true)
+        val found = findDeviceById(device.tvId)?.takeIf { it.id != device.id } ?: return device
+        moveConnection(device, found)
+        return found
+    }
+
+    private fun moveConnection(old: CastDevice, found: CastDevice) {
+        _discoveredDevices.update { list -> list.filter { it.id != old.id } }
+        // Inzwischen getrennt oder anderes Gerät gewählt: nicht zurückwechseln
+        if (_connectedDevice.value?.id == old.id) finishConnect(found, announce = false)
+    }
+
+    private fun finishConnect(device: CastDevice, announce: Boolean = true) {
         _connectedDevice.value = device
         addDiscovered(device)
         prefs.edit()
@@ -485,7 +539,7 @@ object MobileCastManager {
             .apply()
         startStatusPolling(device)
 
-        toast("Mit ${device.name} verbunden")
+        if (announce) toast("Mit ${device.name} verbunden")
     }
 
     /** Der TV kennt unser Token nicht mehr (z. B. "Kopplungen entfernen" am TV). */
@@ -554,16 +608,18 @@ object MobileCastManager {
             .url("http://${device.hostAddress}:${device.port}$path")
             .apply { tokenFor(device)?.let { header("Authorization", "Bearer $it") } }
 
-    private fun toast(message: String) {
+    private fun toast(message: String, long: Boolean = false) {
         scope.launch(Dispatchers.Main) {
-            Toast.makeText(AniWorldApp.instance, message, Toast.LENGTH_SHORT).show()
+            Toast.makeText(AniWorldApp.instance, message, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun startStatusPolling(device: CastDevice) {
         statusPollJob?.cancel()
         statusPollJob = scope.launch {
+            var failures = 0
             while (isActive && _connectedDevice.value?.id == device.id) {
+                var answered = false
                 try {
                     val req = authorizedRequest(device, "/status").build()
                     httpClient.newCall(req).execute().use { res ->
@@ -572,6 +628,7 @@ object MobileCastManager {
                         } else if (res.isSuccessful) {
                             val json = res.body?.string().orEmpty()
                             val obj = JsonParser.parseString(json).asJsonObject
+                            answered = true
                             _tvPlaybackStatus.value = TvPlaybackStatus(
                                 isPlaying = obj.get("isPlaying")?.asBoolean == true,
                                 title = obj.get("title")?.asString.orEmpty(),
@@ -584,7 +641,11 @@ object MobileCastManager {
                         }
                     }
                 } catch (_: Exception) {}
-                delay(1200L)
+                failures = if (answered) 0 else failures + 1
+                // Fernseher aus oder App dort beendet: nicht weiter "läuft" anzeigen. Danach seltener fragen,
+                // damit die Anzeige zurückkommt, sobald er wieder antwortet
+                if (failures == STATUS_MAX_FAILURES && isActive) _tvPlaybackStatus.value = null
+                delay(if (failures >= STATUS_MAX_FAILURES) 5_000L else 1_200L)
             }
         }
     }
@@ -733,17 +794,18 @@ object MobileCastManager {
     }
 
     private fun addDiscovered(device: CastDevice) {
-        val current = _discoveredDevices.value.toMutableList()
-        val index = current.indexOfFirst { it.id == device.id }
-        when {
-            index < 0 -> {
-                current.add(device)
-                Log.i(TAG, "Gerät entdeckt: ${device.name} (${device.hostAddress}:${device.port})")
+        // Viele Abfragen laufen gleichzeitig: update() wiederholt sich, wenn inzwischen ein anderes Gerät dazukam
+        val before = _discoveredDevices.getAndUpdate { list ->
+            val known = list.firstOrNull { it.id == device.id }
+            when {
+                known == null -> list + device
+                // Bekanntes Gerät mit neueren Infos (Kennung/Protokoll) aktualisieren
+                device.protocol > 0 && known != device -> list.map { if (it.id == device.id) device else it }
+                else -> list
             }
-            // Bekanntes Gerät mit neueren Infos (Kennung/Protokoll) aktualisieren
-            device.protocol > 0 && current[index] != device -> current[index] = device
-            else -> return
         }
-        _discoveredDevices.value = current
+        if (before.none { it.id == device.id }) {
+            Log.i(TAG, "Gerät entdeckt: ${device.name} (${device.hostAddress}:${device.port})")
+        }
     }
 }

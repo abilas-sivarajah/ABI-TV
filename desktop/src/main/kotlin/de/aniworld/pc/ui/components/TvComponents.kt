@@ -13,7 +13,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.aniworld.pc.ui.compat.AsyncImage
 import de.aniworld.tv.data.model.AnimeCard
+import de.aniworld.tv.data.model.episodeLabel
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.pc.ui.theme.AccentBlue
@@ -103,7 +103,7 @@ fun TvAnimeCard(
                 if (state.isFocused) onFocused?.invoke()
             }
             .clip(RoundedCornerShape(12.dp))
-            .focusable()
+            // clickable ist selbst fokussierbar; mit einem focusable() davor bräuchte "Zurück" zwei Anläufe
             .clickable { onClick() }
     ) {
         Box(
@@ -239,7 +239,7 @@ fun TvContinueWatchingCard(
                 color = if (isFocused) FocusBorder else Color.White.copy(alpha = 0.08f),
                 shape = RoundedCornerShape(12.dp)
             )
-            .focusable()
+            // clickable ist selbst fokussierbar; mit einem focusable() davor bräuchte "Zurück" zwei Anläufe
             .clickable { onClick() }
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -276,14 +276,10 @@ fun TvContinueWatchingCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            val seasonPrefix = if (entry.seasonLabel.equals("Filme", true)) {
-                "Film ${entry.episodeNumber}"
-            } else {
-                "S${entry.seasonLabel} • E${entry.episodeNumber}"
-            }
+            val prefix = episodeLabel(entry.seasonLabel, entry.episodeNumber, separator = " • ")
 
             Text(
-                text = "$seasonPrefix: ${entry.episodeTitle}",
+                text = listOf(prefix, entry.episodeTitle).filter { it.isNotBlank() }.joinToString(": "),
                 color = TextSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -300,26 +296,24 @@ fun TvContinueWatchingCard(
                 LanguageOption.fromKey(entry.preferredLangKey)?.let { lang ->
                     LanguageBadge(lang)
                 }
-                val minsLeft = ((entry.durationMs - entry.positionMs).coerceAtLeast(0L) / 60000L)
-                if (entry.durationMs > 0) {
-                    Text(
-                        text = if (minsLeft > 0) "noch $minsLeft Min." else "Fast fertig",
-                        color = TextMuted,
-                        fontSize = 10.sp
-                    )
+                if (entry.remainingLabel.isNotEmpty()) {
+                    Text(text = entry.remainingLabel, color = TextMuted, fontSize = 10.sp)
                 }
             }
 
             Spacer(modifier = Modifier.height(6.dp))
 
             LinearProgressIndicator(
-                progress = { entry.progressFraction.coerceIn(0.05f, 1f) },
+                // Angefangen: mindestens ein sichtbarer Anfang; am Beginn der nächsten Folge leer
+                progress = { if (entry.positionMs > 0L) entry.progressFraction.coerceIn(0.05f, 1f) else 0f },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
                     .clip(RoundedCornerShape(2.dp)),
                 color = AccentCyan,
-                trackColor = Color.White.copy(alpha = 0.15f)
+                trackColor = Color.White.copy(alpha = 0.15f),
+                gapSize = 0.dp,
+                drawStopIndicator = {}
             )
         }
     }

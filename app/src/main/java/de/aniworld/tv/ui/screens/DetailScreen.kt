@@ -5,7 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -51,11 +52,16 @@ import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
+import de.aniworld.tv.data.model.episodeLabel
+import de.aniworld.tv.data.model.shownSeason
 import de.aniworld.tv.data.remote.AniWorldScraper
 import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
 import de.aniworld.tv.data.remote.KissAsianScraper
 import de.aniworld.tv.data.remote.SerienStreamScraper
+import de.aniworld.tv.data.remote.TitlePreview
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import de.aniworld.tv.ui.components.LanguageBadge
 import de.aniworld.tv.ui.components.TvFocusableButton
 import de.aniworld.tv.ui.theme.AccentCyan
@@ -81,6 +87,7 @@ fun DetailScreen(
     var selectedLanguage by remember { mutableStateOf(LocalStorage.preferredLanguage) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var retryKey by remember { mutableStateOf(0) }
 
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
     val watchedSet by LocalStorage.watchedEpisodesFlow.collectAsState()
@@ -90,17 +97,28 @@ fun DetailScreen(
         LocalStorage.isInWatchlist(animeSlug)
     }
 
-    val savedProgress = remember(progressList, animeSlug) {
+    val savedEntry = remember(progressList, animeSlug) {
         LocalStorage.getProgressForAnime(animeSlug)
     }
+    // Ist die gespeicherte Folge zu Ende geschaut, geht es mit der nächsten weiter
+    var resumeEntry by remember(savedEntry) { mutableStateOf(savedEntry?.takeIf { it.canContinue }) }
+    LaunchedEffect(savedEntry) {
+        if (savedEntry != null && savedEntry.isFinished) {
+            resumeEntry = TitlePreview.continueEntry(savedEntry).takeIf { it.canContinue }
+        }
+    }
+    val savedProgress = resumeEntry
 
     val primaryFocusRequester = remember { FocusRequester() }
     val loadingBackFocusRequester = remember { FocusRequester() }
+    val seasonFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(animeSlug, selectedSeasonPath) {
+    LaunchedEffect(animeSlug, selectedSeasonPath, retryKey) {
         isLoading = true
-        errorMsg = null
-        runCatching {
+        // Bei einer anderen Staffel bleibt der Hinweis bis zum Ergebnis stehen, sonst verlöre
+        // "Erneut versuchen" beim Drücken den Fokus
+        if (detail == null) errorMsg = null
+        catchingUnlessCancelled {
             when {
                 FilmpalastScraper.isFilmpalastSlug(animeSlug) -> {
                     FilmpalastScraper.fetchDetail(animeSlug)
@@ -119,16 +137,22 @@ fun DetailScreen(
                 }
             }
         }.onSuccess { fetched ->
+            val hadSeasonError = errorMsg != null
             detail = fetched
+            errorMsg = null
             isLoading = false
+            if (hadSeasonError) {
+                delay(60)
+                runCatching { seasonFocusRequester.requestFocus() }
+            }
         }.onFailure { err ->
-            errorMsg = err.message ?: "Fehler beim Laden der Anime-Details"
+            errorMsg = loadErrorMessage(err)
             isLoading = false
         }
     }
 
     // Sobald die Detailseite geladen ist, Fokus automatisch auf den Haupt-Play-Button setzen
-    LaunchedEffect(detail != null, errorMsg != null) {
+    LaunchedEffect(detail != null, detail == null && errorMsg != null) {
         delay(60)
         if (detail != null || errorMsg != null) {
             runCatching { primaryFocusRequester.requestFocus() }
@@ -177,13 +201,13 @@ fun DetailScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         TvFocusableButton(
                             text = "← Zurück",
-                            onClick = onBack,
-                            modifier = Modifier.focusRequester(primaryFocusRequester)
+                            onClick = onBack
                         )
                         TvFocusableButton(
                             text = "Erneut versuchen",
                             isPrimary = true,
-                            onClick = { selectedSeasonPath = selectedSeasonPath }
+                            onClick = { retryKey++ },
+                            modifier = Modifier.focusRequester(primaryFocusRequester)
                         )
                     }
                 }
@@ -281,16 +305,20 @@ fun DetailScreen(
                             else -> LanguageOption.entries
                         }
 
+                        // Der fokussierte Knopf wird etwas größer: mit Rand nach links, damit ihn die Reihe
+                        // nicht abschneidet; der Versatz hält ihn trotzdem bündig mit dem Text darüber
                         LazyRow(
+                            modifier = Modifier.offset(x = (-10).dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            contentPadding = PaddingValues(vertical = 4.dp)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             val firstEp = currentDetail.episodes.firstOrNull()
                             if (savedProgress != null) {
                                 item {
                                     TvFocusableButton(
-                                        text = "▶ Weiterschauen (S${savedProgress.seasonLabel} E${savedProgress.episodeNumber})",
+                                        text = if (savedProgress.isFilm) "▶ Weiterschauen" else
+                                            "▶ Weiterschauen (${episodeLabel(savedProgress.seasonLabel, savedProgress.episodeNumber)})",
                                         isPrimary = true,
                                         modifier = Modifier.focusRequester(primaryFocusRequester),
                                         onClick = {
@@ -381,19 +409,37 @@ fun DetailScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier.offset(x = (-10).dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             items(currentDetail.seasons, key = { it.path }) { season ->
-                                val isSelected = currentDetail.currentSeasonPath.endsWith(season.path) ||
-                                    (selectedSeasonPath == null && season == currentDetail.seasons.firstOrNull { !it.isMovies })
+                                val isSelected = season == currentDetail.shownSeason
                                 val label = if (season.isMovies) "🎬 Filme & Specials" else "Staffel ${season.label}"
                                 TvFocusableButton(
                                     text = label,
+                                    modifier = if (isSelected) Modifier.focusRequester(seasonFocusRequester) else Modifier,
                                     isSelected = isSelected,
-                                    onClick = { selectedSeasonPath = season.path }
+                                    onClick = {
+                                        selectedSeasonPath = season.path
+                                        retryKey++
+                                    }
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // Andere Staffel ließ sich nicht laden: Die Folgen darunter sind noch die der bisherigen
+            errorMsg?.let { message ->
+                item(key = "season_error") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text(text = "⚠️ $message", color = TextSecondary, fontSize = 14.sp)
+                        TvFocusableButton(text = "Erneut versuchen", onClick = { retryKey++ })
                     }
                 }
             }
@@ -484,8 +530,8 @@ private fun EpisodeRowCard(
                 color = if (isFocused) FocusBorder else Color.White.copy(alpha = 0.08f),
                 shape = RoundedCornerShape(12.dp)
             )
-            .focusable()
-            .clickable { onClick() }
+            // clickable ist selbst fokussierbar; mit einem focusable() davor bräuchte "Zurück" zwei Anläufe
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween

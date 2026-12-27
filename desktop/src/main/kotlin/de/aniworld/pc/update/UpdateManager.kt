@@ -36,6 +36,8 @@ object UpdateManager {
 
     private const val TAG = "UpdateManager"
     private const val USER_AGENT = "ABI-TV-Updater"
+    private const val ENV_INSTALLER = "ABITV_INSTALLER"
+    private const val ENV_APP = "ABITV_APP"
     private const val SNOOZE_DURATION_MS = 24L * 60 * 60 * 1000
     const val ASSET_NAME = "ABI_PC.msi"
 
@@ -211,17 +213,23 @@ object UpdateManager {
     private fun installAndRestart(msi: File) {
         val appExe = System.getProperty("jpackage.app-path")?.takeIf { File(it).isFile }
         val script = File(downloadDir, "install-update.cmd")
+        // Pfade kommen als Umgebungsvariablen: cmd liest Skripte in der alten DOS-Codepage, in der
+        // Umlaute im Benutzernamen (C:\Users\Jürgen) sonst einen falschen Pfad ergeben
         script.writeText(
             buildString {
                 appendLine("@echo off")
                 appendLine("timeout /t 2 /nobreak >nul")
-                appendLine("msiexec /i \"${msi.absolutePath}\" /passive /norestart")
-                if (appExe != null) appendLine("start \"\" \"$appExe\"")
+                appendLine("msiexec /i \"%$ENV_INSTALLER%\" /passive /norestart")
+                if (appExe != null) appendLine("start \"\" \"%$ENV_APP%\"")
             },
-            Charsets.UTF_8
+            Charsets.US_ASCII
         )
         ProcessBuilder("cmd.exe", "/c", "start", "\"ABI TV Update\"", "/min", script.absolutePath)
             .directory(downloadDir)
+            .apply {
+                environment()[ENV_INSTALLER] = msi.absolutePath
+                if (appExe != null) environment()[ENV_APP] = appExe
+            }
             .start()
         AppLog.i(TAG, "Installer gestartet: ${msi.name}")
         exitProcess(0)

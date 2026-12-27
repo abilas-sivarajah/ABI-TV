@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
 import de.aniworld.tv.data.model.EpisodeItem
+import de.aniworld.tv.data.model.IntroSkip
 import de.aniworld.tv.data.model.LanguageOption
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -135,6 +136,7 @@ import de.aniworld.pc.ui.theme.TextMuted
 import de.aniworld.pc.ui.theme.TextPrimary
 import de.aniworld.pc.ui.theme.TextSecondary
 import de.aniworld.tv.cast.CastPairing
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import kotlinx.coroutines.delay
 import java.awt.Cursor
 import java.awt.Point
@@ -160,11 +162,18 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
     var controlsVisible by remember { mutableStateOf(true) }
     var sidePanel by remember { mutableStateOf<PlayerPanel?>(null) }
     var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var introSkip by remember { mutableStateOf<IntroSkip?>(null) }
     val pairingNotice by CastPairing.notice.collectAsState()
 
     fun keepControlsAlive() {
         controlsVisible = true
         lastInteraction = System.currentTimeMillis()
+    }
+
+    // "Intro überspringen" (Leiste, Taste I und Knopf über dem Bild)
+    fun skipIntro() {
+        controller.seekBy(IntroSkip.SKIP_MS)
+        introSkip = IntroSkip(controller.currentEpisode?.path, controller.currentPositionMs, System.currentTimeMillis())
     }
 
     // Randloses Vollbild über den Bildschirm des Fensters (bleibt, wenn man auf einen anderen Bildschirm klickt)
@@ -242,7 +251,7 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
             Key.DirectionUp -> { controller.changeVolume(5); true }
             Key.DirectionDown -> { controller.changeVolume(-5); true }
             Key.F, Key.F11 -> { toggleFullscreen(); true }
-            Key.I -> { controller.seekBy(85_000L); true }
+            Key.I -> { skipIntro(); true }
             Key.N -> { controller.playNextEpisode(); true }
             else -> false
         }
@@ -361,14 +370,14 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
     val position = controller.currentPositionMs
     val duration = controller.durationMs
     val episodePath = controller.currentEpisode?.path
-    var introSkippedFor by remember { mutableStateOf<String?>(null) }
     val nextEpisode = controller.findNextEpisode()
     val nextSeason = if (nextEpisode == null) controller.findNextSeason() else null
     val longEnough = duration > 10 * 60_000L
     val showIntroSkip = isSeries && showVideo && longEnough &&
-        position in 5_000L..INTRO_WINDOW_MS && introSkippedFor != episodePath
+        IntroSkip.isOffered(introSkip, episodePath, position)
     val showNextUp = isSeries && showVideo && longEnough &&
         duration - position in 0L..CREDITS_WINDOW_MS && (nextEpisode != null || nextSeason != null)
+    var bottomBarHeight by remember { mutableStateOf(BOTTOM_BAR_ESTIMATE) }
     VideoOverlayButton(
         visible = showIntroSkip || showNextUp,
         label = when {
@@ -378,12 +387,12 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
         },
         icon = if (showNextUp) Icons.Filled.SkipNext else Icons.Filled.FastForward,
         videoBounds = videoBounds,
+        bottomInset = bottomBarHeight,
         onClick = {
             if (showNextUp) {
                 if (nextEpisode != null) controller.playNextEpisode() else controller.playNextSeason()
             } else {
-                controller.seekBy(INTRO_SKIP_MS)
-                introSkippedFor = episodePath
+                skipIntro()
             }
             keepControlsAlive()
         }
@@ -394,13 +403,14 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
     FullscreenBarOverlay(visible = showBars, area = videoBounds, atTop = true, onInteraction = { keepControlsAlive() }) {
         PlayerTopBar(onClose = onClose)
     }
-    FullscreenBarOverlay(visible = showBars, area = videoBounds, atTop = false, onInteraction = { keepControlsAlive() }) {
+    FullscreenBarOverlay(visible = showBars, area = videoBounds, atTop = false, onInteraction = { keepControlsAlive() }, onHeight = { bottomBarHeight = it }) {
         PlayerBottomBar(
             controller = controller,
             isFullscreen = isFullscreen,
             activePanel = sidePanel,
             onTogglePanel = { panel -> sidePanel = if (sidePanel == panel) null else panel },
             onToggleFullscreen = { toggleFullscreen() },
+            onSkipIntro = { skipIntro() },
             onInteraction = { keepControlsAlive() }
         )
     }
@@ -502,9 +512,6 @@ private enum class PlayerPanel { EPISODES, LANGUAGE }
 /** Pausen-Ansicht erst nach kurzer Pause zeigen (kurzes Anhalten soll das Bild nicht verdecken). */
 private const val PAUSE_INFO_DELAY_MS = 2_500L
 
-/** "Intro überspringen" wird in den ersten Minuten angeboten und springt so weit vor wie bisher die Taste I. */
-private const val INTRO_WINDOW_MS = 5 * 60_000L
-private const val INTRO_SKIP_MS = 85_000L
 /** "Nächste Folge" erscheint in den letzten 100 Sekunden (Abspann). */
 private const val CREDITS_WINDOW_MS = 100_000L
 
@@ -632,6 +639,9 @@ private fun StatusCard(content: @Composable () -> Unit) {
     }
 }
 
+/** Höhe der unteren Leiste in Fensterpunkten, bis sie gemessen ist. */
+private const val BOTTOM_BAR_ESTIMATE = 140
+
 /**
  * Leiste im Vollbild als eigenes, halbdurchsichtiges Fenster über dem oberen bzw. unteren Bildrand.
  * Es nimmt keinen Tastaturfokus (Tasten gehen weiter an den Player) und meldet Mausbewegungen,
@@ -644,6 +654,7 @@ private fun FullscreenBarOverlay(
     area: java.awt.Rectangle?,
     atTop: Boolean,
     onInteraction: () -> Unit,
+    onHeight: (Int) -> Unit = {},
     content: @Composable () -> Unit
 ) {
     val owner = LocalComposeWindow.current ?: return
@@ -653,7 +664,7 @@ private fun FullscreenBarOverlay(
     contentState.value = content
     interactionState.value = onInteraction
     // Höhe in Fensterpunkten; zuerst geschätzt, dann gemessen
-    var heightPt by remember { mutableStateOf(if (atTop) 64 else 140) }
+    var heightPt by remember { mutableStateOf(if (atTop) 64 else BOTTOM_BAR_ESTIMATE) }
 
     val window = remember {
         JWindow(owner).apply {
@@ -684,6 +695,8 @@ private fun FullscreenBarOverlay(
     DisposableEffect(Unit) {
         onDispose { window.dispose() }
     }
+
+    LaunchedEffect(heightPt) { onHeight(heightPt) }
 
     LaunchedEffect(visible, heightPt, area) {
         // Über dem Bildbereich des Players (im Fenster unter der Titelleiste, im Vollbild der ganze Bildschirm)
@@ -723,6 +736,7 @@ private fun PlayerBottomBar(
     activePanel: PlayerPanel?,
     onTogglePanel: (PlayerPanel) -> Unit,
     onToggleFullscreen: () -> Unit,
+    onSkipIntro: () -> Unit,
     onInteraction: () -> Unit
 ) {
     val isLive = controller.isLiveStream
@@ -849,12 +863,19 @@ private fun PlayerBottomBar(
                 modifier = Modifier.weight(1.4f)
             )
 
-            // Rechts: nächste Folge, Folgen, Sprache, Vollbild
+            // Rechts: Intro überspringen, nächste Folge, Folgen, Sprache, Vollbild
             Row(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)
             ) {
+                if (hasEpisodes) {
+                    PlayerIconButton(
+                        icon = Icons.Filled.FastForward,
+                        description = "Intro überspringen (Taste I)",
+                        onClick = { onSkipIntro(); onInteraction() }
+                    )
+                }
                 if (nextEpisode != null) {
                     PlayerIconButton(
                         icon = Icons.Filled.SkipNext,
@@ -1010,7 +1031,7 @@ private fun EpisodesPanel(
         }
         scope.launch {
             loading = true
-            viewEpisodes = runCatching { controller.fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+            viewEpisodes = catchingUnlessCancelled { controller.fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
             loading = false
             listState.scrollToItem(0)
         }

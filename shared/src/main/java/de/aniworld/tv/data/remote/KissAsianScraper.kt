@@ -18,7 +18,6 @@ import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Vollständiger Scraper für https://kissasian.cam (KissAsian)
@@ -31,7 +30,7 @@ object KissAsianScraper {
     const val PREFIX = KissAsianRef.PREFIX
     const val EPISODE_PREFIX = KissAsianRef.EPISODE_PREFIX
 
-    private val detailCache = ConcurrentHashMap<String, AnimeDetail>()
+    private val detailCache = TtlCache<AnimeDetail>()
     private val thumbResizeRegex = Regex("""-\d+x\d+(?=\.\w+$)""")
 
     val CATEGORIES: List<Pair<String, String>> = listOf(
@@ -141,22 +140,35 @@ object KissAsianScraper {
 
             val statusOrEp = a.selectFirst(".bt .epx")?.text()?.trim().orEmpty()
             val typez = a.selectFirst(".typez")?.text()?.trim().orEmpty()
-            val subtitleParts = buildList {
-                add(typez.ifBlank { "Drama" })
-                if (statusOrEp.isNotBlank()) add(statusOrEp)
-                add("KissAsian")
-            }
-
             cards.add(
                 AnimeCard(
                     slug = "$PREFIX$rawSlug",
                     title = title,
                     coverUrl = coverUrl,
-                    genreOrSubtitle = subtitleParts.joinToString(" • ")
+                    genreOrSubtitle = cardSubtitle(typez, statusOrEp)
                 )
             )
         }
         return cards
+    }
+
+    /** Kurzer deutscher Untertitel: "Folge 12", "Abgeschlossen", bei Filmen und Shows mit der Art davor. */
+    internal fun cardSubtitle(type: String, statusOrEpisode: String): String {
+        val episode = Regex("""^(?:ep|eps|episode)\.?\s*(\d+.*)$""", RegexOption.IGNORE_CASE).find(statusOrEpisode)
+        val status = when {
+            episode != null -> "Folge ${episode.groupValues[1]}"
+            statusOrEpisode.equals("Completed", true) -> "Abgeschlossen"
+            statusOrEpisode.equals("Ongoing", true) -> "Läuft noch"
+            statusOrEpisode.equals("Upcoming", true) -> "Demnächst"
+            statusOrEpisode.equals("Hiatus", true) -> "Pausiert"
+            else -> statusOrEpisode
+        }
+        val kind = when {
+            type.equals("Movie", true) -> "Film"
+            type.equals("Drama", true) -> ""
+            else -> type
+        }
+        return listOf(kind, status).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Drama" }
     }
 
     private fun extractSeriesSlugFromCardHref(href: String): String {
@@ -217,7 +229,8 @@ object KissAsianScraper {
 
             val description = doc.select(".bixbox.synp .entry-content p")
                 .mapNotNull { it.text().trim().takeIf(String::isNotBlank) }
-                .joinToString("\n\n")
+                // Ohne Leerzeile: Gekürzt stünde sonst in der letzten Zeile nur "…"
+                .joinToString("\n")
                 .ifBlank {
                     doc.selectFirst(".bixbox.synp .entry-content, .info-content .desc")?.text()?.trim().orEmpty()
                 }
@@ -231,13 +244,13 @@ object KissAsianScraper {
                 thumbResizeRegex.replace(abs, "")
             } else ""
 
-            val ratingVal = doc.selectFirst("meta[itemprop=\"ratingValue\"]")?.attr("content")?.trim().orEmpty()
+            // Nur die Zahl; den Stern setzen die Apps davor
+            val rating = doc.selectFirst("meta[itemprop=\"ratingValue\"]")?.attr("content")?.trim().orEmpty()
                 .ifBlank {
                     doc.selectFirst(".rating strong")?.text()
                         ?.replace("Rating", "", ignoreCase = true)
                         ?.trim().orEmpty()
                 }
-            val rating = if (ratingVal.isNotBlank()) "⭐ $ratingVal" else ""
 
             var year = ""
             var country = ""
@@ -288,7 +301,7 @@ object KissAsianScraper {
                     .replace(title, "", ignoreCase = true)
                     .replace(Regex("""^[\s\-–:]+"""), "")
                     .trim()
-                    .ifBlank { "Episode $epNumFromText" }
+                    .ifBlank { "Folge $epNumFromText" }
 
                 val secondary = if (subBadge.isNotBlank()) "$subBadge • ENG SUB" else ""
 

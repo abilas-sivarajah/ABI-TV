@@ -137,9 +137,11 @@ object LiveTvTree {
                 Ep(name, 0, 0, "", channel)
             }
         }
-        return parsed.groupBy { it.show }
-            .toSortedMap(String.CASE_INSENSITIVE_ORDER)
-            .map { (show, eps) ->
+        // "Dark" und "DARK" sind dieselbe Serie; der Titel kommt von der ersten Folge
+        return parsed.groupBy { it.show.lowercase() }
+            .toSortedMap()
+            .map { (_, eps) ->
+                val show = eps.first().show
                 val showId = "$groupId/$show"
                 fun episodeChannel(ep: Ep) = ep.channel.copy(
                     name = if (ep.season > 0) {

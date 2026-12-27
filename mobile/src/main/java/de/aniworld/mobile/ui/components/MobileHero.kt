@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -177,14 +178,22 @@ private fun MobileHeroPage(
     val play = rememberPlayAction(slug, onPlayTitle)
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val heroHeight = (maxWidth * 1.28f).coerceIn(440.dp, 560.dp)
+        // Handy quer: Das Banner bliebe sonst höher als der Bildschirm. Das Plakat steht dann links neben dem Text
+        val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+        val isCompact = screenHeight < 480.dp
+        val heroHeight = if (isCompact) {
+            (screenHeight - 142.dp).coerceIn(220.dp, 340.dp)
+        } else {
+            (maxWidth * 1.28f).coerceIn(440.dp, 560.dp)
+        }
+        val showsPoster = !isWideBackdrop && anime.coverUrl.isNotBlank()
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(heroHeight)
                 .clickable { onOpenDetail() }
         ) {
-            if (!isWideBackdrop && anime.coverUrl.isNotBlank()) {
+            if (showsPoster) {
                 // blur gibt es erst ab Android 12; darunter das Bild stärker abdunkeln
                 val canBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 AsyncImage(
@@ -229,15 +238,15 @@ private fun MobileHeroPage(
                     )
             )
 
-            if (!isWideBackdrop && anime.coverUrl.isNotBlank()) {
+            if (showsPoster) {
                 AsyncImage(
                     model = anime.coverUrl,
                     contentDescription = anime.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 16.dp)
-                        .height(heroHeight * 0.52f)
+                        .align(if (isCompact) Alignment.CenterStart else Alignment.TopCenter)
+                        .padding(top = if (isCompact) 0.dp else 16.dp, start = if (isCompact) 24.dp else 0.dp)
+                        .height(if (isCompact) heroHeight - 48.dp else heroHeight * 0.52f)
                         .aspectRatio(2f / 3f)
                         .clip(RoundedCornerShape(14.dp))
                         .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
@@ -248,7 +257,12 @@ private fun MobileHeroPage(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 20.dp, bottom = 22.dp),
+                    .padding(
+                        // Quer neben das Plakat rücken (dessen Breite = 2/3 der Höhe)
+                        start = if (isCompact && showsPoster) 44.dp + (heroHeight - 48.dp) * (2f / 3f) else 20.dp,
+                        end = 20.dp,
+                        bottom = 22.dp
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
@@ -484,7 +498,7 @@ private class PlayAction(val label: String, val error: String?, val start: () ->
 private fun rememberPlayAction(slug: String, onPlayTitle: MobilePlayTitle): PlayAction {
     val scope = rememberCoroutineScope()
     val progressList by LocalStorage.progressFlow.collectAsState()
-    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug) }
+    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug)?.takeIf { it.canContinue } }
     var isStarting by remember(slug) { mutableStateOf(false) }
     var error by remember(slug) { mutableStateOf<String?>(null) }
 

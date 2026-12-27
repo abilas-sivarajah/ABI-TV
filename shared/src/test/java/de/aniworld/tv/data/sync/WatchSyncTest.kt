@@ -24,6 +24,15 @@ class WatchSyncTest {
     private fun item(slug: String, addedAt: Long) = SyncWatchlistItem(slug = slug, title = slug, addedAt = addedAt)
 
     @Test
+    fun fertigGeschauteSerieBleibtAufBeidenGeraetenFertig() {
+        val open = SyncState(progress = listOf(progress("a", 12, updatedAt = 10)))
+        val done = SyncState(progress = listOf(progress("a", 12, updatedAt = 10).copy(completed = true)))
+
+        assertTrue(WatchSync.merge(open, done).progress.single().completed)
+        assertTrue(WatchSync.merge(done, open).progress.single().completed)
+    }
+
+    @Test
     fun neuereFolgeVomPcErscheintAufDemHandy() {
         val phone = SyncState(
             watched = (1..4).map { "/anime/solo-leveling/staffel-1/episode-$it" },

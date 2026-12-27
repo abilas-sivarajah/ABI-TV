@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import de.aniworld.tv.data.model.AniWorldPaths
 import de.aniworld.tv.data.model.AnimeCard
+import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.tv.data.sync.SyncState
@@ -32,7 +33,9 @@ object LocalStorage {
     private const val KEY_CUSTOM_M3U_URL = "custom_m3u_url_v1"
     private const val KEY_M3U_FOLDER = "m3u_folder_v1"
     private const val KEY_M3U_FOLDER_NAME = "m3u_folder_name_v1"
+    /** Favoriten im Klartext (ältere Versionen oder wenn das Gerät nicht verschlüsseln kann). */
     private const val KEY_FAVORITE_CHANNELS = "live_favorite_channels_v1"
+    private const val KEY_FAVORITE_CHANNELS_ENCRYPTED = "live_favorite_channels_v2"
     private const val KEY_LETTERBOXD_USERS = "letterboxd_users_v1"
     // Für den Abgleich mit dem Sync-Gerät: wann ein Titel auf die Merkliste kam bzw. entfernt wurde
     private const val KEY_WATCHLIST_ADDED = "watchlist_added_v1"
@@ -79,7 +82,7 @@ object LocalStorage {
     val watchedEpisodesFlow: StateFlow<Set<String>> = _watchedEpisodesFlow.asStateFlow()
 
     private val _letterboxdUsersFlow = MutableStateFlow<List<String>>(emptyList())
-    /** Letterboxd-Benutzer, deren Watchlists im Reiter "Watchlist" erscheinen (Handy und TV). */
+    /** Letterboxd-Benutzer, deren Watchlists im Reiter "Merkliste" erscheinen (Handy und TV). */
     val letterboxdUsersFlow: StateFlow<List<String>> = _letterboxdUsersFlow.asStateFlow()
 
     /** Muss beim App-Start vor dem ersten Zugriff aufgerufen werden. */
@@ -106,9 +109,36 @@ object LocalStorage {
     fun toggleFavoriteChannel(streamUrl: String): Boolean {
         val current = _favoriteChannelsFlow.value
         val updated = if (streamUrl in current) current - streamUrl else current + streamUrl
-        prefs.putStringSet(KEY_FAVORITE_CHANNELS, updated)
+        saveFavoriteChannels(updated)
         _favoriteChannelsFlow.value = updated
         return streamUrl in updated
+    }
+
+    /**
+     * Senderadressen von IPTV-Anbietern enthalten Benutzername und Passwort, deshalb nur verschlüsselt
+     * ablegen. Ohne [secretCodec] bleibt es wie bei [customM3uUrl] beim Klartext.
+     */
+    private fun saveFavoriteChannels(channels: Set<String>) {
+        val encrypted = secretCodec?.let { codec ->
+            runCatching { SECRET_PREFIX + codec.encrypt(gson.toJson(channels)) }.getOrNull()
+        }
+        if (encrypted == null) {
+            prefs.putStringSet(KEY_FAVORITE_CHANNELS, channels)
+            return
+        }
+        prefs.putString(KEY_FAVORITE_CHANNELS_ENCRYPTED, encrypted)
+        if (prefs.getStringSet(KEY_FAVORITE_CHANNELS, emptySet()).isNotEmpty()) {
+            prefs.putStringSet(KEY_FAVORITE_CHANNELS, emptySet())
+        }
+    }
+
+    private fun readEncryptedFavoriteChannels(): Set<String> {
+        val raw = prefs.getString(KEY_FAVORITE_CHANNELS_ENCRYPTED, "").orEmpty()
+        if (!raw.startsWith(SECRET_PREFIX)) return emptySet()
+        val json = secretCodec?.decrypt(raw.removePrefix(SECRET_PREFIX)) ?: return emptySet()
+        return runCatching {
+            gson.fromJson<Set<String>>(json, object : TypeToken<Set<String>>() {}.type)
+        }.getOrNull().orEmpty()
     }
 
     // ------------------- Letterboxd-Benutzer -------------------
@@ -170,11 +200,19 @@ object LocalStorage {
             prefs.putString(KEY_CUSTOM_M3U_URL, stored)
         }
 
-    /** Link aus älteren Versionen (noch Klartext) verschlüsseln; nach dem Setzen von [secretCodec] aufrufen. */
+    /**
+     * Verschlüsselte Favoriten lesen und Klartext aus älteren Versionen (Link zur Liste, Favoriten)
+     * verschlüsseln; nach dem Setzen von [secretCodec] aufrufen.
+     */
     fun encryptStoredSecrets() {
         if (secretCodec == null) return
         val raw = prefs.getString(KEY_CUSTOM_M3U_URL, "") ?: ""
         if (raw.isNotBlank() && !raw.startsWith(SECRET_PREFIX)) customM3uUrl = raw
+
+        val plainFavorites = prefs.getStringSet(KEY_FAVORITE_CHANNELS, emptySet())
+        val favorites = readEncryptedFavoriteChannels() + plainFavorites
+        if (plainFavorites.isNotEmpty()) saveFavoriteChannels(favorites)
+        _favoriteChannelsFlow.value = favorites
     }
 
     /** Eigener Ordner mit M3U-Dateien (PC: Pfad, Android: Ordner-Freigabe content://…); leer = keiner. */
@@ -237,12 +275,21 @@ object LocalStorage {
 
     // ------------------- Weiterschauen & Episoden-Fortschritt -------------------
 
-    fun saveWatchProgress(rawEntry: WatchProgressEntry) {
+    /**
+     * Merkt sich die Stelle in einer Folge. Ist sie zu Ende geschaut, zeigt "Weiterschauen" gleich auf den
+     * Anfang der Folge [next]; [isLast] = es gibt sicher keine weitere Folge.
+     */
+    fun saveWatchProgress(rawEntry: WatchProgressEntry, next: EpisodeItem? = null, isLast: Boolean = false) {
         val entry = rawEntry.withNormalizedPath()
+        val stored = when {
+            !entry.isFinished -> entry
+            next != null -> entry.movedTo(next).withNormalizedPath()
+            else -> entry.copy(completed = isLast)
+        }
         synchronized(lock) {
             val current = _progressFlow.value.toMutableList()
             current.removeAll { it.animeSlug == entry.animeSlug }
-            current.add(0, entry)
+            current.add(0, stored)
             val trimmed = current.take(WatchSync.MAX_PROGRESS)
             prefs.putString(KEY_PROGRESS, gson.toJson(trimmed))
             _progressFlow.value = trimmed
@@ -260,14 +307,24 @@ object LocalStorage {
         return _progressFlow.value.firstOrNull { it.animeSlug == clean }
     }
 
+    /** Nach der gespeicherten Folge gibt es keine weitere: aus "Weiterschauen" nehmen, die Stelle aber behalten. */
+    fun markCompleted(entry: WatchProgressEntry) {
+        synchronized(lock) {
+            val updated = _progressFlow.value.map {
+                if (it.animeSlug == entry.animeSlug && it.episodePath == entry.episodePath) it.copy(completed = true) else it
+            }
+            if (updated == _progressFlow.value) return
+            prefs.putString(KEY_PROGRESS, gson.toJson(updated))
+            _progressFlow.value = updated
+        }
+        _localEdits.tryEmit(Unit)
+    }
+
     fun getSavedPositionForEpisode(episodePath: String): Long {
         val key = AniWorldPaths.normalize(episodePath)
         val entry = _progressFlow.value.firstOrNull { it.episodePath == key } ?: return 0L
-        // Wenn bereits zu > 93 % beendet, wieder von vorne starten
-        if (entry.durationMs > 0 && entry.positionMs.toFloat() / entry.durationMs >= 0.93f) {
-            return 0L
-        }
-        return entry.positionMs
+        // Schon zu Ende geschaut: wieder von vorne starten
+        return if (entry.isFinished) 0L else entry.positionMs
     }
 
     fun removeFromContinueWatching(slug: String) {

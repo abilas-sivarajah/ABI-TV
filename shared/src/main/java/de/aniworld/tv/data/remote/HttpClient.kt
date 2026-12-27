@@ -14,6 +14,9 @@ import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+/** Antwort mit Statuscode ab 400. Der Text enthält den Code ("HTTP 404 …"). */
+class HttpStatusException(val code: Int, url: String) : java.io.IOException("HTTP $code für $url")
+
 object HttpClient {
 
     const val BASE_URL = "https://aniworld.to"
@@ -132,7 +135,7 @@ object HttpClient {
 
     /**
      * Lädt eine Seite und liefert (End-URL nach Weiterleitungen, Inhalt).
-     * Mit [requireSuccess] wirft ein Statuscode ab 400 eine IOException ("HTTP 404 …"), statt die Fehlerseite zu liefern.
+     * Mit [requireSuccess] wirft ein Statuscode ab 400 eine [HttpStatusException], statt die Fehlerseite zu liefern.
      */
     fun getHtml(url: String, referer: String = "$BASE_URL/", requireSuccess: Boolean = false): Pair<String, String> {
         val fullUrl = if (url.startsWith("http")) url else "$BASE_URL${if (url.startsWith("/")) "" else "/"}$url"
@@ -142,7 +145,7 @@ object HttpClient {
             .build()
         okHttp.newCall(req).execute().use { res ->
             if (requireSuccess && !res.isSuccessful) {
-                throw java.io.IOException("HTTP ${res.code} für $fullUrl")
+                throw HttpStatusException(res.code, fullUrl)
             }
             val body = res.body?.string().orEmpty()
             return res.request.url.toString() to body

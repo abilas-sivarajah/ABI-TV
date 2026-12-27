@@ -465,11 +465,16 @@ object LiveTvRepository {
             val body = fetchM3uText(customUrl)
             val list = buildCustomList(customUrl, body)
             AppLog.i(TAG, "Eigene Liste: ${list.channels.size} Einträge, ${list.trees.size} Länder (${System.currentTimeMillis() - started} ms)")
-            if (list.channels.isEmpty()) {
-                errors += "Die eigene Liste enthält keine abspielbaren Sender."
-            } else {
+            if (list.channels.isNotEmpty()) {
                 saveCustomCopy(customUrl, body)
+                return list.also { customCache = it }
             }
+            // Leere Antwort oder Fehlerseite des Anbieters: die zuletzt funktionierende Liste behalten
+            lastGoodCustomList(customUrl)?.let {
+                errors += "Eigene Liste ist gerade leer – zeige die zuletzt geladene."
+                return it
+            }
+            errors += "Die eigene Liste enthält keine abspielbaren Sender."
             list
         } catch (e: CancellationException) {
             throw e
@@ -479,28 +484,26 @@ object LiveTvRepository {
             errors += "Die eigene Liste ist zu groß für dieses Gerät."
             customCache?.takeIf { it.url == customUrl }
         } catch (e: Exception) {
-            // Kurzer Aussetzer: die zuletzt geladene Liste dieser Adresse weiter zeigen
-            customCache?.takeIf { it.url == customUrl }?.let {
-                errors += "Eigene Liste gerade nicht erreichbar."
+            lastGoodCustomList(customUrl)?.let {
+                errors += "Eigene Liste gerade nicht erreichbar – zeige die zuletzt geladene."
                 return it
-            }
-            // Sonst die zuletzt gespeicherte Kopie vom Gerät
-            readCustomCopy(customUrl)?.let { body ->
-                val list = buildCustomList(customUrl, body)
-                if (list.channels.isNotEmpty()) {
-                    errors += "Eigene Liste gerade nicht erreichbar – zeige die zuletzt geladene."
-                    return list
-                }
             }
             errors += "Eigene Liste nicht erreichbar (${e.message ?: e.javaClass.simpleName})."
             null
         }
     }
 
+    /** Zuletzt geladene Liste dieser Adresse: aus dem Speicher, sonst die gespeicherte Kopie vom Gerät. */
+    private fun lastGoodCustomList(url: String): CustomList? {
+        customCache?.takeIf { it.url == url && it.channels.isNotEmpty() }?.let { return it }
+        val body = readCustomCopy(url) ?: return null
+        return buildCustomList(url, body).takeIf { it.channels.isNotEmpty() }?.also { customCache = it }
+    }
+
     private fun buildCustomList(url: String, body: String): CustomList {
         val custom = parseM3u(body)
         val trees = if (LiveTvTree.hasGroups(custom)) LiveTvTree.buildGrouped(custom, "iptv:") else emptyList()
-        return CustomList(url, custom, trees).also { customCache = it }
+        return CustomList(url, custom, trees)
     }
 
     // ------------------- Kopie der eigenen Liste -------------------

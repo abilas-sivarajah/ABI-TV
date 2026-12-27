@@ -209,6 +209,22 @@ fun MobileLiveTvScreen(
 
     LaunchedEffect(Unit) { reload(force = false) }
 
+    // Gewählter Hauptreiter bleibt sichtbar, auch wenn er weit rechts steht
+    val tabRowState = rememberLazyListState()
+    LaunchedEffect(selectedCategory, trees.size) {
+        val treeIndex = trees.indexOfFirst { TREE_PREFIX + it.id == selectedCategory }
+        val index = if (treeIndex >= 0) treeIndex else {
+            val presetIndex = LiveTvRepository.CATEGORIES.indexOfFirst { it.id == selectedCategory }
+            if (presetIndex < 0) return@LaunchedEffect
+            trees.size + presetIndex
+        }
+        val layout = tabRowState.layoutInfo
+        val chip = layout.visibleItemsInfo.firstOrNull { it.index == index }
+        val isFullyVisible = chip != null && chip.offset >= 0 && chip.offset + chip.size <= layout.viewportEndOffset
+        // Den Reiter davor mit anschneiden, damit man sieht, dass es dort weitergeht
+        if (!isFullyVisible) tabRowState.animateScrollToItem((index - 1).coerceAtLeast(0))
+    }
+
     val selectedRoot = trees.firstOrNull { TREE_PREFIX + it.id == selectedCategory }
 
     // Flache Reiter: feste Sender und eine Liste ohne Gruppen; sortierte Listen und Ordner haben eigene Reiter
@@ -300,7 +316,7 @@ fun MobileLiveTvScreen(
 
         // Hauptreiter: zuerst die eigenen Listen (Länder, Ordner), danach die festen Kategorien
         item(span = { GridItemSpan(maxLineSpan) }) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(state = tabRowState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(trees, key = { TREE_PREFIX + it.id }) { root ->
                     val id = TREE_PREFIX + root.id
                     LiveChip("${root.icon} ${root.title}".trim(), selectedCategory == id) {

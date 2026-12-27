@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,7 +47,6 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.SeasonLink
@@ -124,6 +124,7 @@ import de.aniworld.tv.cast.PlayCommand
 import de.aniworld.tv.cast.TvCastManager
 import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.EpisodeItem
+import de.aniworld.tv.data.model.IntroSkip
 import de.aniworld.tv.data.model.HosterLink
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.ResolvedStream
@@ -137,6 +138,7 @@ import de.aniworld.tv.data.remote.HttpClient
 import de.aniworld.tv.data.remote.LiveTvRepository
 import de.aniworld.tv.data.remote.LiveTvTree
 import de.aniworld.tv.data.remote.StreamResolver
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import de.aniworld.tv.ui.components.LanguageBadge
 import de.aniworld.tv.ui.components.TvFocusableButton
 import de.aniworld.tv.ui.components.TvPairingOverlay
@@ -149,7 +151,9 @@ import de.aniworld.tv.ui.theme.TextMuted
 import de.aniworld.tv.ui.theme.TextPrimary
 import de.aniworld.tv.ui.theme.TextSecondary
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 @UnstableApi
@@ -175,6 +179,8 @@ class PlayerActivity : ComponentActivity() {
     private var directStreamUrl: String? = null
     private var streamHeaders: Map<String, String> = emptyMap()
     private var liveRetryCount = 0
+    /** Seit wann der Sender (wieder) läuft; 0 = gerade nicht. */
+    private var liveRunningSince = 0L
 
     private var isResolving by mutableStateOf(true)
     private var statusMessage by mutableStateOf("Lade verfügbare Streams...")
@@ -183,13 +189,16 @@ class PlayerActivity : ComponentActivity() {
     private var isBuffering by mutableStateOf(false)
     /** Seit wann der Live-Sender puffert (0 = gerade nicht). */
     private var liveStallSince = 0L
-    private var isPlaying by mutableStateOf(true)
+    /** Soll laufen – auch während des Pufferns; danach richtet sich der Play/Pause-Knopf. */
+    private var playWhenReady by mutableStateOf(true)
     private var currentPositionMs by mutableLongStateOf(0L)
     private var durationMs by mutableLongStateOf(0L)
     private var controlsVisible by mutableStateOf(true)
     private var lastInteractionTime by mutableLongStateOf(System.currentTimeMillis())
     private var resolveJob: Job? = null
     private var releasedInBackground = false
+    /** Player nicht sichtbar (Home-Taste, Bildschirmschoner): Dann darf nichts anfangen zu spielen. */
+    private var inBackground = false
 
     /** Seitenleiste rechts (Folgen, Sprache) oder null. */
     private var sidePanel by mutableStateOf<PlayerPanel?>(null)
@@ -198,7 +207,10 @@ class PlayerActivity : ComponentActivity() {
     /** Beschreibung des Titels (für die Pausen-Ansicht). */
     private var titleDescription by mutableStateOf("")
     private var seasonsLoadedFor = ""
-    private var introSkippedFor by mutableStateOf<String?>(null)
+    /** Im Abspann der letzten Folge im Voraus geladene nächste Staffel. */
+    private var upcomingSeason: SeasonLink? = null
+    private var upcomingEpisodes: List<EpisodeItem> = emptyList()
+    private var introSkip by mutableStateOf<IntroSkip?>(null)
     /** Zählt jede Sekunde hoch, damit zeitabhängige Anzeigen (Pausen-Ansicht) neu geprüft werden. */
     private var idleTick by mutableIntStateOf(0)
     /** Steht "Intro überspringen"/"Nächste Folge" im Bild? Dann geht OK an diesen Knopf. */
@@ -234,7 +246,7 @@ class PlayerActivity : ComponentActivity() {
             when (action.lowercase()) {
                 "play" -> exoPlayer?.play()
                 "pause" -> exoPlayer?.pause()
-                "toggle" -> exoPlayer?.let { if (it.isPlaying) it.pause() else it.play() }
+                "toggle" -> togglePause()
                 "seek" -> if (arg >= 0) exoPlayer?.seekTo(arg)
                 "seek_by" -> seekBy(arg)
             }
@@ -251,6 +263,7 @@ class PlayerActivity : ComponentActivity() {
                 titleEn = "",
                 languages = listOfNotNull(LanguageOption.fromKey(cmd.preferredLangKey))
             )
+            leaveCurrentTitle(cmd.animeSlug)
             animeSlug = cmd.animeSlug
             animeTitle = cmd.animeTitle
             coverUrl = cmd.coverUrl
@@ -269,6 +282,8 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // Ohne Titel nur nach vorn geholt (Handy hat den Auftrag schon direkt übergeben): nichts überschreiben
+        if (!intent.hasExtra(EXTRA_EPISODE) && !intent.hasExtra(EXTRA_DIRECT_STREAM_URL)) return
         setIntent(intent)
         handleIntent(intent)
     }
@@ -287,6 +302,7 @@ class PlayerActivity : ComponentActivity() {
             LocalStorage.preferredLanguage.langKey
         )
 
+        leaveCurrentTitle(newSlug)
         if (newSlug.isNotBlank()) animeSlug = newSlug
         if (newTitle.isNotBlank()) animeTitle = newTitle
         if (newCover.isNotBlank()) coverUrl = newCover
@@ -295,8 +311,6 @@ class PlayerActivity : ComponentActivity() {
         if (live && !directUrl.isNullOrBlank()) {
             channelFolderId = intent.getStringExtra(EXTRA_FOLDER_ID)
             channelMenuNode = null
-            // Läuft gerade eine Folge (z. B. per Handy umgeschaltet), deren Fortschritt vorher sichern
-            persistCurrentProgress()
             resolveJob?.cancel()
             isDirectVod = LiveTvTree.isVod(directUrl)
             isLiveStream = !isDirectVod
@@ -338,7 +352,7 @@ class PlayerActivity : ComponentActivity() {
 
         if (ep != null) {
             loadEpisodeAndPlay(ep)
-        } else if (currentEpisode == null) {
+        } else {
             errorMessage = "Keine Episode ausgewählt."
             isResolving = false
         }
@@ -354,12 +368,13 @@ class PlayerActivity : ComponentActivity() {
                 exoPlayer?.let { p ->
                     currentPositionMs = p.currentPosition.coerceAtLeast(0L)
                     durationMs = p.duration.coerceAtLeast(0L)
-                    isPlaying = p.isPlaying
+                    playWhenReady = p.playWhenReady
                     checkLiveStall(p)
 
                     currentEpisode?.let { currentEp ->
                         TvCastManager.updatePlaybackStatus(
-                            isPlaying = p.isPlaying,
+                            // Beim Puffern weiter "läuft" melden, sonst zeigt das Handy "Abspielen"
+                            isPlaying = p.playWhenReady && p.playbackState != Player.STATE_ENDED,
                             title = animeTitle,
                             episodeTitle = currentEp.displayTitle,
                             seasonLabel = currentEp.seasonLabel,
@@ -398,8 +413,18 @@ class PlayerActivity : ComponentActivity() {
         val nextEpisode = if (isLiveStream) null else findNextEpisode()
         val nextSeason = if (isLiveStream || nextEpisode != null) null else findNextSeason()
         val longEnough = durationMs > 10 * 60_000L
-        val showIntroSkip = isSeries && videoReady && longEnough &&
-            currentPositionMs in 5_000L..INTRO_WINDOW_MS && introSkippedFor != episodePath
+        val introOffered = isSeries && videoReady && longEnough &&
+            IntroSkip.isOffered(introSkip, episodePath, currentPositionMs)
+        // Ohne Leisten belegt der Knopf die OK-Taste: nach kurzer Zeit weg damit, dann pausiert OK wieder.
+        // In der Leiste bleibt "Intro überspringen" erreichbar.
+        var introTimedOut by remember(episodePath, introOffered) { mutableStateOf(false) }
+        LaunchedEffect(episodePath, introOffered, controlsVisible) {
+            if (introOffered && !controlsVisible) {
+                delay(INTRO_BUTTON_MS)
+                introTimedOut = true
+            }
+        }
+        val showIntroSkip = introOffered && !introTimedOut
         val showNextUp = isSeries && videoReady && longEnough &&
             durationMs - currentPositionMs in 0L..CREDITS_WINDOW_MS && (nextEpisode != null || nextSeason != null)
         overlayButtonVisible = (showIntroSkip || showNextUp) && sidePanel == null
@@ -407,7 +432,7 @@ class PlayerActivity : ComponentActivity() {
         // Pausen-Ansicht wie bei Netflix: nach kurzer Pause ohne Eingabe Titel und Beschreibung über dem Bild
         // (idleTick zählt jede Sekunde hoch, damit diese Zeitbedingung neu geprüft wird)
         // Nicht bei Live TV: Dort kam sie bei Hängern des Senders, obwohl niemand pausiert hatte
-        val pausedIdle = idleTick >= 0 && !isLiveStream && !isPlaying && videoReady && sidePanel == null &&
+        val pausedIdle = idleTick >= 0 && !isLiveStream && !playWhenReady && videoReady && sidePanel == null &&
             System.currentTimeMillis() - lastInteractionTime > PAUSE_INFO_DELAY_MS
         pauseInfoVisible = pausedIdle
 
@@ -500,8 +525,7 @@ class PlayerActivity : ComponentActivity() {
                         if (showNextUp) {
                             if (nextEpisode != null) playNextEpisode() else playNextSeason()
                         } else {
-                            seekBy(INTRO_SKIP_MS)
-                            introSkippedFor = episodePath
+                            skipIntro()
                         }
                         keepControlsAlive()
                     }
@@ -671,7 +695,7 @@ class PlayerActivity : ComponentActivity() {
 
     /**
      * Unten: Fortschritt über die ganze Breite mit Restzeit (fokussiert: Links/Rechts spult),
-     * darunter links Play/Spulen, in der Mitte der Titel, rechts nächste Folge, Folgen und Sprache.
+     * darunter links Play/Spulen, in der Mitte der Titel, rechts Intro überspringen, nächste Folge, Folgen und Sprache.
      */
     @Composable
     private fun PlayerBottomBar(nextEpisode: EpisodeItem?, nextSeason: SeasonLink?) {
@@ -706,6 +730,34 @@ class PlayerActivity : ComponentActivity() {
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.92f))))
                 .padding(start = 36.dp, end = 36.dp, top = 40.dp, bottom = 18.dp)
         ) {
+            // Titel in eigener Zeile (Serie fett, dann "St. 1 · Flg. 22  Episodentitel"): Zwischen den
+            // Knöpfen blieben nur ein paar Buchstaben übrig
+            val episode = currentEpisode
+            val title = buildAnnotatedString {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(if (isLiveStream) "Live TV" else animeTitle) }
+                if (episode != null && !isLiveStream) {
+                    val isMovie = episode.seasonLabel.equals("Film", true) || (seasonEpisodes.size <= 1 && seasons.size <= 1)
+                    if (!isMovie) {
+                        val season = episode.seasonLabel.takeIf { it.isNotBlank() && !it.equals("Filme", true) }
+                        append("   ")
+                        append(if (season != null) "St. $season · Flg. ${episode.number}" else "Flg. ${episode.number}")
+                        episode.displayTitle.takeIf { it.isNotBlank() && it != animeTitle && !it.startsWith("Folge ") }
+                            ?.let { append("   $it") }
+                    }
+                } else if (isLiveStream) {
+                    episode?.displayTitle?.takeIf { it.isNotBlank() }?.let { append("   $it") }
+                }
+            }
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 17.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
             if (!isLiveStream) {
                 var barFocused by remember { mutableStateOf(false) }
                 val fraction = if (durationMs > 0) (currentPositionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
@@ -777,8 +829,8 @@ class PlayerActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     PlayerIconButton(
-                        icon = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        label = if (isPlaying) "Pause" else "Abspielen",
+                        icon = if (playWhenReady) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        label = if (playWhenReady) "Pause" else "Abspielen",
                         large = true,
                         modifier = Modifier.focusRequester(playFocus),
                         onClick = { togglePause(); keepControlsAlive() }
@@ -791,40 +843,14 @@ class PlayerActivity : ComponentActivity() {
                     }
                 }
 
-                // Mitte: Titel – Serie fett, dann "St. 1 · Flg. 22  Episodentitel"
-                val episode = currentEpisode
-                val title = buildAnnotatedString {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(if (isLiveStream) "Live TV" else animeTitle) }
-                    if (episode != null && !isLiveStream) {
-                        val isMovie = episode.seasonLabel.equals("Film", true) || (seasonEpisodes.size <= 1 && seasons.size <= 1)
-                        if (!isMovie) {
-                            val season = episode.seasonLabel.takeIf { it.isNotBlank() && !it.equals("Filme", true) }
-                            append("   ")
-                            append(if (season != null) "St. $season · Flg. ${episode.number}" else "Flg. ${episode.number}")
-                            episode.displayTitle.takeIf { it.isNotBlank() && it != animeTitle && !it.startsWith("Folge ") }
-                                ?.let { append("   $it") }
-                        }
-                    } else if (isLiveStream) {
-                        episode?.displayTitle?.takeIf { it.isNotBlank() }?.let { append("   $it") }
-                    }
-                }
-                Text(
-                    text = title,
-                    color = TextPrimary,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .padding(top = 14.dp)
-                )
-
-                // Rechts: nächste Folge, Folgen, Sprache
+                // Rechts: Intro überspringen, nächste Folge, Folgen, Sprache
                 Row(
                     modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)
                 ) {
+                    if (hasEpisodes) {
+                        PlayerIconButton(icon = Icons.Filled.FastForward, label = "Intro überspringen", onClick = { skipIntro(); keepControlsAlive() })
+                    }
                     if (nextEpisode != null) {
                         PlayerIconButton(icon = Icons.Filled.SkipNext, label = "Nächste Folge", onClick = { playNextEpisode(); keepControlsAlive() })
                     } else if (nextSeason != null) {
@@ -895,6 +921,8 @@ class PlayerActivity : ComponentActivity() {
                 softWrap = false,
                 modifier = Modifier
                     .padding(top = 3.dp)
+                    // Lange Beschriftungen dürfen über den Knopf hinausragen (nur eine ist sichtbar)
+                    .wrapContentWidth(unbounded = true)
                     .alpha(if (focused) 1f else 0f)
             )
         }
@@ -966,7 +994,7 @@ class PlayerActivity : ComponentActivity() {
             }
             scope.launch {
                 loading = true
-                viewEpisodes = runCatching { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+                viewEpisodes = catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
                 loading = false
                 focusTarget = viewEpisodes.firstOrNull()?.path
             }
@@ -1202,7 +1230,7 @@ class PlayerActivity : ComponentActivity() {
             titleDescription = ""
         }
         lifecycleScope.launch {
-            val detail = runCatching { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
+            val detail = catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
             if (animeSlug != slug) return@launch
             if (needSeasons) {
                 seasons = detail.seasons
@@ -1214,7 +1242,7 @@ class PlayerActivity : ComponentActivity() {
                 detail.episodes
             } else {
                 val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
-                runCatching { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
+                catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
             }
             if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
                 seasonEpisodes = ArrayList(episodes)
@@ -1237,6 +1265,30 @@ class PlayerActivity : ComponentActivity() {
         val current = currentSeason ?: return null
         return seasons.drop(seasons.indexOf(current) + 1).firstOrNull { !it.isMovies }
     }
+
+    /**
+     * Erste Folge der nächsten Staffel, sobald die letzte Folge der laufenden fast zu Ende ist: Dann zeigt
+     * "Weiterschauen" gleich dorthin, und der Wechsel geht ohne Warten.
+     */
+    private fun prefetchNextSeason() {
+        if (durationMs <= 0L || currentPositionMs < durationMs * 0.9f || findNextEpisode() != null) return
+        val season = findNextSeason() ?: return
+        if (upcomingSeason == season) return
+        val slug = animeSlug
+        upcomingSeason = season
+        upcomingEpisodes = emptyList()
+        lifecycleScope.launch {
+            val episodes = catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+            if (animeSlug != slug || upcomingSeason != season) return@launch
+            // Nicht geladen: beim nächsten Speichern nochmal versuchen
+            if (episodes.isEmpty()) upcomingSeason = null else upcomingEpisodes = episodes
+        }
+    }
+
+    /** Folgen der Staffel, falls sie schon im Voraus geladen sind; sonst jetzt laden. */
+    private suspend fun episodesOfNextSeason(season: SeasonLink): List<EpisodeItem> =
+        upcomingEpisodes.takeIf { upcomingSeason == season && it.isNotEmpty() }
+            ?: catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
 
     private suspend fun fetchSeasonEpisodes(season: SeasonLink): List<EpisodeItem> =
         fetchDetailFor(animeSlug, season.path).episodes
@@ -1268,13 +1320,26 @@ class PlayerActivity : ComponentActivity() {
     private fun playNextSeason() {
         val next = findNextSeason() ?: return
         lifecycleScope.launch {
-            val episodes = runCatching { fetchSeasonEpisodes(next) }.getOrDefault(emptyList())
+            val episodes = episodesOfNextSeason(next)
             episodes.firstOrNull()?.let { playEpisodeOf(it, episodes) }
         }
     }
 
     private fun togglePause() {
-        exoPlayer?.let { if (it.isPlaying) it.pause() else it.play() }
+        val player = exoPlayer ?: return
+        if (player.playWhenReady) {
+            player.pause()
+        } else {
+            // Nach dem Ende spielt "Abspielen" wieder von vorne
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
+            player.play()
+        }
+    }
+
+    /** Ende ohne weitere Folge: Der Knopf zeigt wieder "Abspielen". */
+    private fun stopAtEnd() {
+        exoPlayer?.pause()
+        keepControlsAlive()
     }
 
     /** Startet den Live-Sender (neu) am aktuellen Live-Punkt. */
@@ -1312,9 +1377,19 @@ class PlayerActivity : ComponentActivity() {
         reconnectLive(error.errorCodeName)
     }
 
+    /**
+     * Lief der Sender eine Weile, bekommt der nächste Aussetzer wieder alle Versuche. Bricht er dagegen
+     * jedes Mal gleich wieder ab, kommt nach dem letzten Versuch die Fehlermeldung statt einer Endlosschleife.
+     */
+    private fun resetRetriesAfterStableRun() {
+        if (liveRunningSince > 0L && System.currentTimeMillis() - liveRunningSince > LIVE_STABLE_MS) liveRetryCount = 0
+        liveRunningSince = 0L
+    }
+
     /** Kurze Aussetzer der Quelle selbst abfangen, statt sofort einen Fehler zu zeigen. */
     private fun reconnectLive(reason: String) {
         liveStallSince = 0L
+        resetRetriesAfterStableRun()
         if (liveRetryCount < MAX_LIVE_RETRIES) {
             liveRetryCount++
             isResolving = true
@@ -1363,6 +1438,9 @@ class PlayerActivity : ComponentActivity() {
 
         currentEpisode = episode
         failedHosterPaths.clear()
+        // Gehört zur vorigen Folge; nach der Rückkehr aus dem Hintergrund liefe sonst deren Stream
+        activeHoster = null
+        availableHosters = emptyList()
         isResolving = true
         errorMessage = null
         statusMessage = "Lade Folge ${episode.number} …"
@@ -1370,7 +1448,7 @@ class PlayerActivity : ComponentActivity() {
         loadSeasonsIfNeeded()
 
         resolveJob = lifecycleScope.launch {
-            val hosters = runCatching {
+            val hosters = catchingUnlessCancelled {
                 when {
                     // Nur das eindeutige Präfix: AniWorld-Pfade (/anime/stream/...) enthalten ebenfalls "/stream/"
                     FilmpalastScraper.isFilmpalastEpisodePath(episode.path) -> {
@@ -1390,6 +1468,7 @@ class PlayerActivity : ComponentActivity() {
                     }
                 }
             }.getOrDefault(emptyList())
+            ensureActive()
 
             if (hosters.isEmpty()) {
                 isResolving = false
@@ -1419,7 +1498,9 @@ class PlayerActivity : ComponentActivity() {
         for (candidate in candidates) {
             if (candidate.redirectPath in failedHosterPaths) continue
             statusMessage = "Starte …"
-            val resolved = runCatching { StreamResolver.resolveHoster(candidate) }.getOrNull()
+            val resolved = catchingUnlessCancelled { StreamResolver.resolveHoster(candidate) }.getOrNull()
+            // Inzwischen etwas anderes gestartet: Abbruch nicht als kaputten Hoster werten
+            currentCoroutineContext().ensureActive()
             if (resolved != null) {
                 activeHoster = candidate
                 selectedLangKey = candidate.langKey
@@ -1463,14 +1544,15 @@ class PlayerActivity : ComponentActivity() {
         errorMessage = null
         statusMessage = "Starte …"
 
-        lifecycleScope.launch {
-            runCatching {
-                StreamResolver.resolveHoster(hoster)
-            }.onSuccess { resolved ->
+        resolveJob?.cancel()
+        resolveJob = lifecycleScope.launch {
+            val result = catchingUnlessCancelled { StreamResolver.resolveHoster(hoster) }
+            ensureActive()
+            result.onSuccess { resolved ->
                 activeHoster = hoster
                 isResolving = false
                 startExoPlayer(ep, resolved)
-            }.onFailure { err ->
+            }.onFailure {
                 isResolving = false
                 errorMessage = "Wiedergabe fehlgeschlagen. Bitte erneut versuchen."
             }
@@ -1478,6 +1560,11 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun startExoPlayer(episode: EpisodeItem, stream: ResolvedStream) {
+        if (inBackground) {
+            // Stream wurde erst nach der Home-Taste gefunden: beim Zurückkommen starten (siehe onStart)
+            releasedInBackground = true
+            return
+        }
         // Adressen eigener Listen enthalten Benutzername und Passwort: nie im Klartext ins Protokoll
         Log.i("PlayerActivity", "Starting ExoPlayer url=${LiveTvRepository.maskCredentials(stream.streamUrl)}")
         val resumePos = if (isLiveStream) {
@@ -1511,11 +1598,13 @@ class PlayerActivity : ComponentActivity() {
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         isBuffering = playbackState == Player.STATE_BUFFERING
-                        if (playbackState == Player.STATE_READY) liveRetryCount = 0
+                        if (playbackState == Player.STATE_READY && liveRunningSince == 0L) {
+                            liveRunningSince = System.currentTimeMillis()
+                        }
                         if (isLiveStream && playbackState == Player.STATE_ENDED) {
                             reconnectLive("Sender unterbrochen")
                         }
-                        if (isDirectVod && playbackState == Player.STATE_ENDED) keepControlsAlive()
+                        if (isDirectVod && playbackState == Player.STATE_ENDED) stopAtEnd()
                         if (!isLiveStream && !isDirectVod && playbackState == Player.STATE_ENDED) {
                             LocalStorage.markEpisodeWatched(episode.path)
                             val next = findNextEpisode()
@@ -1525,12 +1614,14 @@ class PlayerActivity : ComponentActivity() {
                             } else if (findNextSeason() != null) {
                                 currentPositionMs = 0L
                                 playNextSeason()
+                            } else {
+                                stopAtEnd()
                             }
                         }
                     }
 
-                    override fun onIsPlayingChanged(playing: Boolean) {
-                        this@PlayerActivity.isPlaying = playing
+                    override fun onPlayWhenReadyChanged(ready: Boolean, reason: Int) {
+                        this@PlayerActivity.playWhenReady = ready
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -1559,6 +1650,7 @@ class PlayerActivity : ComponentActivity() {
             player.seekTo(resumePos)
         }
         player.playWhenReady = true
+        playWhenReady = true
         player.prepare()
 
         exoPlayer = player
@@ -1583,9 +1675,25 @@ class PlayerActivity : ComponentActivity() {
         currentPositionMs = p.currentPosition
     }
 
+    /** "Intro überspringen" – aus der Leiste jederzeit, über dem Bild nur in den ersten Minuten. */
+    private fun skipIntro() {
+        seekBy(IntroSkip.SKIP_MS)
+        introSkip = IntroSkip(currentEpisode?.path, currentPositionMs, System.currentTimeMillis())
+    }
+
     private fun keepControlsAlive() {
         controlsVisible = true
         lastInteractionTime = System.currentTimeMillis()
+    }
+
+    /**
+     * Vor dem Wechsel auf einen anderen Titel: Fortschritt der laufenden Folge noch unter ihrem eigenen Titel
+     * sichern und sie dann vergessen, damit sie nicht unter dem neuen Titel gespeichert wird.
+     */
+    private fun leaveCurrentTitle(newSlug: String) {
+        // "Weiterschauen" kennt pro Serie nur eine Stelle – bei derselben Serie gilt die gerade vom Handy geschickte
+        if (newSlug.isBlank() || newSlug != animeSlug) persistCurrentProgress()
+        currentEpisode = null
     }
 
     private fun persistCurrentProgress() {
@@ -1597,6 +1705,8 @@ class PlayerActivity : ComponentActivity() {
         val dur = p.duration
         if (pos < 5_000L || dur <= 0L) return
 
+        prefetchNextSeason()
+        val nextSeason = findNextSeason()
         LocalStorage.saveWatchProgress(
             WatchProgressEntry(
                 animeSlug = animeSlug,
@@ -1610,7 +1720,9 @@ class PlayerActivity : ComponentActivity() {
                 positionMs = pos,
                 durationMs = dur,
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            next = findNextEpisode() ?: upcomingEpisodes.firstOrNull()?.takeIf { nextSeason != null && upcomingSeason == nextSeason },
+            isLast = findNextEpisode() == null && nextSeason == null && currentSeason != null && !needsSeasonEpisodes()
         )
     }
 
@@ -2000,9 +2112,12 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        inBackground = false
         // Nach Home-Taste/Bildschirmschoner wurde der Player in onStop freigegeben: an gleicher Stelle neu starten
         if (releasedInBackground) {
             releasedInBackground = false
+            // Eine neue Folge oder ein neuer Sender lädt schon: nicht zusätzlich den alten Stream starten
+            if (isResolving && resolveJob?.isActive == true) return
             when {
                 isLiveStream || isDirectVod -> reconnectLive()
                 activeHoster != null -> resolveAndPlaySingleHoster(activeHoster!!)
@@ -2013,6 +2128,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        inBackground = true
         persistCurrentProgress()
         if (exoPlayer != null && !isFinishing) {
             releasedInBackground = true
@@ -2055,6 +2171,8 @@ class PlayerActivity : ComponentActivity() {
         /** Kennzeichnet Live-Sender im Status für die Handy-Fernbedienung. */
         const val LIVE_SEASON_LABEL = "LIVE"
         private const val MAX_LIVE_RETRIES = 3
+        /** Länger als [LIVE_STALL_MS]: Ein Sender, der nur kurz anläuft und dann hängt, gilt nicht als stabil. */
+        private const val LIVE_STABLE_MS = 45_000L
         /** So lange darf ein Live-Sender puffern, bevor neu verbunden wird. */
         private const val LIVE_STALL_MS = 15_000L
         /** Senderwahl ohne Eingabe nach so langer Zeit schließen. */
@@ -2065,9 +2183,8 @@ class PlayerActivity : ComponentActivity() {
         private const val CONTROLS_HIDE_MS = 5_000L
         /** Pausen-Ansicht erst nach kurzer Pause zeigen (kurzes Anhalten soll das Bild nicht verdecken). */
         private const val PAUSE_INFO_DELAY_MS = 2_500L
-        /** "Intro überspringen" in den ersten Minuten; springt so weit vor wie bisher "+85s Intro Skip". */
-        private const val INTRO_WINDOW_MS = 5 * 60_000L
-        private const val INTRO_SKIP_MS = 85_000L
+        /** So lange steht "Intro überspringen" ohne Leisten im Bild und bekommt das OK. */
+        private const val INTRO_BUTTON_MS = 10_000L
         /** "Nächste Folge" erscheint in den letzten 100 Sekunden (Abspann). */
         private const val CREDITS_WINDOW_MS = 100_000L
 

@@ -41,6 +41,8 @@ import javax.swing.JWindow
  * das genau über der rechten unteren Ecke des Bildes liegt. Es gehört zum App-Fenster (bleibt also
  * nur über diesem, nicht über anderen Programmen) und nimmt keinen Tastaturfokus.
  *
+ * @param bottomInset Höhe der unteren Leiste: Der Knopf steht immer darüber. Die Leiste ist auch ein eigenes
+ *   Fenster und läge sonst über dem Knopf, sobald man die Maus zu ihm bewegt.
  * @param videoBounds Lage des Videobilds auf dem Bildschirm (AWT-Koordinaten); null = ausblenden
  */
 @Composable
@@ -49,6 +51,7 @@ fun VideoOverlayButton(
     label: String,
     icon: ImageVector,
     videoBounds: Rectangle?,
+    bottomInset: Int,
     onClick: () -> Unit
 ) {
     val owner = LocalComposeWindow.current ?: return
@@ -76,7 +79,7 @@ fun VideoOverlayButton(
         onDispose { window.dispose() }
     }
 
-    LaunchedEffect(visible, videoBounds, label) {
+    LaunchedEffect(visible, videoBounds, bottomInset, label) {
         val bounds = videoBounds
         if (!visible || bounds == null || bounds.width < 300 || bounds.height < 200) {
             window.isVisible = false
@@ -86,7 +89,7 @@ fun VideoOverlayButton(
         val height = 54
         window.setSize(width, height)
         window.shape = RoundRectangle2D.Double(0.0, 0.0, width.toDouble(), height.toDouble(), 14.0, 14.0)
-        window.setLocation(bounds.x + bounds.width - width - 40, bounds.y + bounds.height - height - 40)
+        window.setLocation(bounds.x + bounds.width - width - 40, bounds.y + bounds.height - bottomInset - height - 16)
         if (!window.isVisible) window.isVisible = true
     }
 }

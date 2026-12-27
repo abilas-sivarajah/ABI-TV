@@ -25,14 +25,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -42,6 +49,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -60,9 +69,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -83,7 +89,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -116,6 +124,7 @@ import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
 import de.aniworld.tv.data.remote.SerienStreamScraper
 import de.aniworld.tv.data.remote.TitlePreview
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import de.aniworld.tv.data.update.AppRelease
 import de.aniworld.tv.data.update.UpdateCheckResult
 import de.aniworld.tv.data.update.UpdateManager
@@ -136,6 +145,90 @@ enum class MobileTab(val label: String, val icon: ImageVector) {
 
 /** Anime-Genres ("Beliebt"/"Neu" stecken schon in der Übersicht). */
 private val MobileAnimeGenres = AniWorldScraper.GENRE_CATEGORIES.filter { it.first !in setOf("beliebt", "neu", "isekai") }
+
+/** Unterhalb dieser Bildschirmhöhe (Handy quer) werden obere und untere Leiste flacher. */
+private const val COMPACT_HEIGHT_DP = 480
+
+/**
+ * Untere Leiste mit gleich breiten Reitern. Die NavigationBar von Material ist für höchstens fünf
+ * gedacht: Mit sechs liefen die Beschriftungen auf schmalen Handys ineinander.
+ */
+@Composable
+private fun BottomBar(
+    currentTab: MobileTab,
+    isCompact: Boolean,
+    insets: WindowInsets,
+    onSelect: (MobileTab) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgSurface)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color.White.copy(alpha = 0.06f))
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(insets)
+                .height(if (isCompact) 44.dp else 64.dp)
+                .selectableGroup()
+        ) {
+            BottomBarTabs.forEach { tab ->
+                val isSelected = tab == currentTab
+                val tint = if (isSelected) AccentCyan else TextSecondary
+                val itemModifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .selectable(selected = isSelected, role = Role.Tab, onClick = { onSelect(tab) })
+                val label: @Composable () -> Unit = {
+                    Text(
+                        text = tab.label,
+                        color = tint,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (isCompact) {
+                    Row(
+                        modifier = itemModifier,
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(tab.icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        label()
+                    }
+                } else {
+                    Column(
+                        modifier = itemModifier,
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(48.dp)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) AccentCyan.copy(alpha = 0.16f) else Color.Transparent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(tab.icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+                        }
+                        Spacer(modifier = Modifier.height(3.dp))
+                        label()
+                    }
+                }
+            }
+        }
+    }
+}
 
 /** Reiter der unteren Leiste; die Suche sitzt wie am PC als Lupe in der oberen Leiste. */
 private val BottomBarTabs = listOf(
@@ -215,7 +308,9 @@ fun MobileHomeScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
-    val progressList by LocalStorage.progressFlow.collectAsState()
+    val allProgress by LocalStorage.progressFlow.collectAsState()
+    // Zu Ende geschaute Filme und Serien ohne weitere Folge gehören nicht in "Weiterschauen"
+    val progressList = remember(allProgress) { allProgress.filter { it.canContinue } }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateCheckStatus by remember { mutableStateOf<String?>(null) }
@@ -225,22 +320,38 @@ fun MobileHomeScreen(
     val watchlistSlugs = remember(watchlist) { watchlist.map { it.cleanSlug }.toSet() }
     val onShowTitle: (AnimeCard) -> Unit = { sheetTitle = it }
 
-    // Zurück führt von jedem Reiter erst zur Startseite (aus der Suche dorthin, woher sie kam),
-    // statt die App zu verlassen
+    // Zurück führt aus einer Kategorie erst zu den Highlights des Reiters, von dort zur Startseite
+    // (aus der Suche dorthin, woher sie kam), statt die App zu verlassen
     BackHandler(enabled = state.currentTab != MobileTab.START) {
-        state.currentTab = if (state.currentTab == MobileTab.SEARCH) state.tabBeforeSearch else MobileTab.START
+        val catalog = when (state.currentTab) {
+            MobileTab.ANIMES -> state.animes
+            MobileTab.MOVIES -> state.movies
+            MobileTab.SERIES -> state.series
+            else -> null
+        }
+        when {
+            catalog != null && catalog.selectedCat != "OVERVIEW" -> catalog.selectedCat = "OVERVIEW"
+            state.currentTab == MobileTab.SEARCH -> state.currentTab = state.tabBeforeSearch
+            else -> state.currentTab = MobileTab.START
+        }
     }
+
+    // Handy quer: Die Leisten würden sonst fast die halbe Höhe belegen
+    val isCompact = LocalConfiguration.current.screenHeightDp < COMPACT_HEIGHT_DP
+    // Navigationsleiste und Kameraausschnitt liegen quer an der Seite
+    val barInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
 
     Scaffold(
         containerColor = BgPrimary,
+        contentWindowInsets = barInsets,
         topBar = {
             // Obere Leiste mit Logo, Cast-Button und Einstellungen (respektiert Statusleiste / Uhrzeit)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(BgPrimary)
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .windowInsetsPadding(barInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .padding(horizontal = 16.dp, vertical = if (isCompact) 0.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -296,26 +407,12 @@ fun MobileHomeScreen(
             Column {
                 MiniRemoteBar()
 
-                NavigationBar(
-                    containerColor = BgSurface,
-                    tonalElevation = 8.dp
-                ) {
-                    BottomBarTabs.forEach { tab ->
-                        NavigationBarItem(
-                            selected = state.currentTab == tab,
-                            onClick = { state.selectTab(tab) },
-                            icon = { Icon(tab.icon, contentDescription = null) },
-                            label = { Text(tab.label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = AccentCyan,
-                                selectedTextColor = AccentCyan,
-                                unselectedIconColor = TextSecondary,
-                                unselectedTextColor = TextSecondary,
-                                indicatorColor = AccentCyan.copy(alpha = 0.15f)
-                            )
-                        )
-                    }
-                }
+                BottomBar(
+                    currentTab = state.currentTab,
+                    isCompact = isCompact,
+                    insets = barInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
+                    onSelect = { state.selectTab(it) }
+                )
             }
         }
     ) { padding ->
@@ -648,14 +745,28 @@ private fun MobileStartTab(
     LaunchedEffect(reloadKey) {
         if (state.startLoaded) return@LaunchedEffect
         isLoading = true
-        coroutineScope {
-            val movies = async { runCatching { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList()) }
-            val series = async { runCatching { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList()) }
-            state.startTopMovies = movies.await().distinctBy { it.cleanSlug }.take(24)
-            state.startPopularSeries = series.await().distinctBy { it.cleanSlug }.take(24)
+        // Fällt eine der beiden Quellen aus, erscheint die andere Reihe trotzdem; die fehlende wird nach
+        // kurzer Zeit (und beim nächsten Öffnen der Startseite) nochmal geladen
+        for (waitMs in TitlePreview.START_RETRY_DELAYS_MS) {
+            delay(waitMs)
+            coroutineScope {
+                val movies = async {
+                    state.startTopMovies.ifEmpty {
+                        catchingUnlessCancelled { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
+                    }
+                }
+                val series = async {
+                    state.startPopularSeries.ifEmpty {
+                        catchingUnlessCancelled { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
+                    }
+                }
+                state.startTopMovies = movies.await().distinctBy { it.cleanSlug }.take(24)
+                state.startPopularSeries = series.await().distinctBy { it.cleanSlug }.take(24)
+            }
+            state.startLoaded = state.startTopMovies.isNotEmpty() && state.startPopularSeries.isNotEmpty()
+            isLoading = false
+            if (state.startLoaded) break
         }
-        state.startLoaded = state.startTopMovies.isNotEmpty() || state.startPopularSeries.isNotEmpty()
-        isLoading = false
     }
 
     // Beliebte Animes: die Reihe "Beliebt bei AniWorld" der AniWorld-Startseite
@@ -838,7 +949,7 @@ private fun MobileContinueRow(
 ) {
     Column {
         Text(
-            text = "▶ Weiterschauen",
+            text = "🕒 Weiterschauen",
             color = TextPrimary,
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
@@ -949,9 +1060,9 @@ private fun MobileCatalogTab(
         }
         isLoading = true
         if (cat == "OVERVIEW") {
-            catalog.overviewSections = runCatching { loadOverview() }.getOrDefault(emptyList())
+            catalog.overviewSections = catchingUnlessCancelled { loadOverview() }.getOrDefault(emptyList())
         } else {
-            val firstPage = runCatching { loadCategory(cat, 1) }.getOrDefault(emptyList())
+            val firstPage = catchingUnlessCancelled { loadCategory(cat, 1) }.getOrDefault(emptyList())
             catalog.categoryItems = firstPage.distinctBy { it.cleanSlug }
             catalog.loadedCat = cat
             catalog.page = 1
@@ -968,7 +1079,7 @@ private fun MobileCatalogTab(
         isLoadingMore = true
         loadMoreFailed = false
         scope.launch {
-            val result = runCatching { loadCategory(cat, nextPage) }
+            val result = catchingUnlessCancelled { loadCategory(cat, nextPage) }
             // Inzwischen andere Kategorie gewählt: Ergebnis verwerfen
             if (catalog.loadedCat == cat) {
                 result.onSuccess { more ->
@@ -1153,14 +1264,14 @@ private fun MobileSearchTab(
         coroutineScope {
             if (suggestionMovies.isEmpty()) launch {
                 val loaded = state.startTopMovies.ifEmpty {
-                    runCatching { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
+                    catchingUnlessCancelled { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
                 } + state.movies.overviewSections.flatMap { it.items }
                 suggestionMovies = loaded.distinctBy { it.cleanSlug }
                 searchSuggestionMovies = suggestionMovies
             }
             if (suggestionSeries.isEmpty()) launch {
                 val loaded = state.startPopularSeries.ifEmpty {
-                    runCatching { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
+                    catchingUnlessCancelled { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
                 } + state.series.overviewSections.flatMap { it.items }
                 suggestionSeries = loaded.distinctBy { it.cleanSlug }
                 searchSuggestionSeries = suggestionSeries
@@ -1200,16 +1311,16 @@ private fun MobileSearchTab(
 
         // Seiten können nur "Titel enthält" – darum mit Teilbegriffen abfragen und danach selbst
         // nach Wortanfängen filtern (TitleSearch): "sp" → "Marvel's Spider-Man", "spiderman" → "Spider-Man"
-        suspend fun animes() = runCatching { AniWorldScraper.searchCatalog(trimmed) }.getOrDefault(emptyList())
+        suspend fun animes() = catchingUnlessCancelled { AniWorldScraper.searchCatalog(trimmed) }.getOrDefault(emptyList())
         suspend fun movies(): List<AnimeCard> = coroutineScope {
             val found = TitleSearch.siteQueries(trimmed)
-                .map { q -> async { runCatching { FilmpalastScraper.searchMovies(q) }.getOrDefault(emptyList()) } }
+                .map { q -> async { catchingUnlessCancelled { FilmpalastScraper.searchMovies(q) }.getOrDefault(emptyList()) } }
                 .awaitAll()
                 .flatten()
                 .filterNot { it.title.contains("*ENGLISH*", ignoreCase = true) || SingleEpisodeTitle.containsMatchIn(it.title) }
             TitleSearch.filterAndRank(found, trimmed)
         }
-        suspend fun series() = runCatching { SerienStreamScraper.searchSeries(trimmed) }.getOrDefault(emptyList())
+        suspend fun series() = catchingUnlessCancelled { SerienStreamScraper.searchSeries(trimmed) }.getOrDefault(emptyList())
             .withoutStoAnime(stoAnimeSlugs)
 
         val combined = coroutineScope {

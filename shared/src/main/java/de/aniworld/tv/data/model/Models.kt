@@ -212,10 +212,72 @@ data class WatchProgressEntry(
     val preferredLangKey: Int,
     val positionMs: Long,
     val durationMs: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /** Letzte vorhandene Folge zu Ende geschaut: Es gibt nichts zum Weiterschauen, bis eine neue erscheint. */
+    val completed: Boolean = false
 ) : Serializable {
     val progressFraction: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+    /** Im Abspann oder danach: Die Folge gilt als zu Ende geschaut. */
+    val isFinished: Boolean
+        get() = progressFraction >= FINISHED_FRACTION
+
+    /** Einzelner Film (nicht die Filme einer Serie, die stehen unter "Filme"). */
+    val isFilm: Boolean
+        get() = seasonLabel.equals("Film", ignoreCase = true)
+
+    /** Gehört in "Weiterschauen"? Zu Ende geschaute Filme und Serien ohne weitere Folge nicht. */
+    val canContinue: Boolean
+        get() = !isFinished || !(completed || isFilm)
+
+    /** Was die Karte neben dem Balken anzeigt, z. B. "noch 12 Min."; leer, wenn die Laufzeit unbekannt ist. */
+    val remainingLabel: String
+        get() {
+            if (isFinished || (positionMs <= 0L && durationMs <= 0L)) return "Nächste Folge"
+            if (durationMs <= 0L) return ""
+            val minutes = (durationMs - positionMs).coerceAtLeast(0L) / 60_000L
+            return if (minutes > 0) "noch $minutes Min." else "Fast fertig"
+        }
+
+    /** Derselbe Titel, aber am Anfang der Folge [next]. */
+    fun movedTo(next: EpisodeItem): WatchProgressEntry = copy(
+        seasonLabel = next.seasonLabel,
+        episodeNumber = next.number,
+        episodeTitle = next.displayTitle,
+        episodePath = next.path,
+        positionMs = 0L,
+        durationMs = 0L,
+        completed = false
+    )
+
+    companion object {
+        /** Ab diesem Anteil gilt eine Folge als zu Ende geschaut. */
+        const val FINISHED_FRACTION = 0.93f
+    }
+}
+
+/**
+ * Kurze Angabe zu einer Folge: "S1 E4", "Film 2" (Filme einer Serie), "Film" – oder leer, wenn die Quelle
+ * keine Staffel kennt (Titel aus eigenen Listen).
+ */
+fun episodeLabel(seasonLabel: String, number: Int, separator: String = " "): String = when {
+    seasonLabel.isBlank() -> ""
+    seasonLabel.equals("Film", ignoreCase = true) -> "Film"
+    seasonLabel.equals("Filme", ignoreCase = true) -> "Film $number"
+    else -> "S$seasonLabel${separator}E$number"
+}
+
+/** Staffel, deren Folgen gerade geladen sind; genau eine, damit nicht zwei Knöpfe hervorgehoben sind. */
+val AnimeDetail.shownSeason: SeasonLink?
+    get() = seasons.firstOrNull { currentSeasonPath.endsWith(it.path) }
+        ?: seasons.firstOrNull { season -> season.label == episodes.firstOrNull()?.seasonLabel }
+        ?: seasons.firstOrNull { !it.isMovies }
+
+/** Nächste reguläre Staffel nach der Staffel [currentLabel] (ohne "Filme"); null, wenn es keine gibt. */
+fun List<SeasonLink>.nextAfter(currentLabel: String): SeasonLink? {
+    val index = indexOfFirst { it.label == currentLabel }
+    return if (index < 0) null else drop(index + 1).firstOrNull { !it.isMovies }
 }
 
 enum class SearchScope(

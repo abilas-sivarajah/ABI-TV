@@ -115,6 +115,8 @@ import de.aniworld.pc.platform.LetterboxdAccount
 import de.aniworld.pc.platform.LetterboxdUsers
 import de.aniworld.tv.data.remote.LetterboxdLists
 import de.aniworld.tv.data.remote.withoutStoAnime
+import de.aniworld.tv.data.remote.TitlePreview
+import de.aniworld.tv.data.remote.TtlCache
 import de.aniworld.tv.data.remote.StoAnimeFilter
 import de.aniworld.tv.cast.CastPairing
 import de.aniworld.pc.cast.PcCastManager
@@ -131,6 +133,7 @@ import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
 import de.aniworld.tv.data.remote.KissAsianScraper
 import de.aniworld.tv.data.remote.SerienStreamScraper
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import de.aniworld.tv.data.update.AppRelease
 import de.aniworld.tv.data.update.UpdateCheckResult
 import de.aniworld.pc.update.UpdateManager
@@ -161,7 +164,7 @@ enum class MainNavTab(val label: String) {
     LIVETV("Live TV"),
     SEARCH("Suche"),
     GENRES("Genres"),
-    WATCHLIST("Watchlist"),
+    WATCHLIST("Merkliste"),
     SETTINGS("Einstellungen")
 }
 
@@ -261,7 +264,9 @@ fun HomeScreen(
     val activeTabFocusRequester = remember { FocusRequester() }
 
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
-    val progressList by LocalStorage.progressFlow.collectAsState()
+    val allProgress by LocalStorage.progressFlow.collectAsState()
+    // Zu Ende geschaute Filme und Serien ohne weitere Folge gehören nicht in "Weiterschauen"
+    val progressList = remember(allProgress) { allProgress.filter { it.canContinue } }
 
     LaunchedEffect(Unit) {
         delay(50)
@@ -611,14 +616,28 @@ private fun StartTabContent(
     LaunchedEffect(Unit) {
         if (uiState.startLoaded) return@LaunchedEffect
         isLoading = true
-        coroutineScope {
-            val movies = async { runCatching { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList()) }
-            val series = async { runCatching { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList()) }
-            uiState.startTopMovies = movies.await().distinctBy { it.cleanSlug }.take(24)
-            uiState.startPopularSeries = series.await().distinctBy { it.cleanSlug }
+        // Fällt eine der beiden Quellen aus, erscheint die andere Reihe trotzdem; die fehlende wird nach
+        // kurzer Zeit (und beim nächsten Öffnen der Startseite) nochmal geladen
+        for (waitMs in TitlePreview.START_RETRY_DELAYS_MS) {
+            delay(waitMs)
+            coroutineScope {
+                val movies = async {
+                    uiState.startTopMovies.ifEmpty {
+                        catchingUnlessCancelled { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
+                    }
+                }
+                val series = async {
+                    uiState.startPopularSeries.ifEmpty {
+                        catchingUnlessCancelled { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
+                    }
+                }
+                uiState.startTopMovies = movies.await().distinctBy { it.cleanSlug }.take(24)
+                uiState.startPopularSeries = series.await().distinctBy { it.cleanSlug }
+            }
+            uiState.startLoaded = uiState.startTopMovies.isNotEmpty() && uiState.startPopularSeries.isNotEmpty()
+            isLoading = false
+            if (uiState.startLoaded) break
         }
-        uiState.startLoaded = uiState.startTopMovies.isNotEmpty() || uiState.startPopularSeries.isNotEmpty()
-        isLoading = false
     }
 
     // Beliebte Animes: die Reihe "Beliebt bei AniWorld" der AniWorld-Startseite
@@ -669,7 +688,7 @@ private fun StartTabContent(
             item(key = "start_continue_watching") {
                 Column {
                     SectionHeader(
-                        title = "▶️ Weiterschauen",
+                        title = "🕒 Weiterschauen",
                         subtitle = "${continueWatching.size} Titel im Verlauf"
                     )
                     ScrollLazyRow(
@@ -753,9 +772,13 @@ private fun AnimeTabContent(
     LaunchedEffect(selectedPath, genreReloadKey) {
         if (selectedPath == "OVERVIEW") return@LaunchedEffect
         lastGenre = selectedPath
-        if (uiState.animeLoadedPath == selectedPath && uiState.animeGenreItems.isNotEmpty()) return@LaunchedEffect
+        if (uiState.animeLoadedPath == selectedPath && uiState.animeGenreItems.isNotEmpty()) {
+            // Ein anderes Genre war vielleicht noch am Laden und wurde abgebrochen
+            genreLoading = false
+            return@LaunchedEffect
+        }
         genreLoading = true
-        val firstPage = runCatching { AniWorldScraper.fetchCategoryOrGenre(selectedPath) }.getOrDefault(emptyList())
+        val firstPage = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(selectedPath) }.getOrDefault(emptyList())
         uiState.animeGenreItems = firstPage.distinctBy { it.cleanSlug }
         uiState.animeLoadedPath = selectedPath
         uiState.animePage = 1
@@ -772,7 +795,7 @@ private fun AnimeTabContent(
         isLoadingMore = true
         loadMoreFailed = false
         scope.launch {
-            val result = runCatching { AniWorldScraper.fetchCategoryOrGenre(path, nextPage) }
+            val result = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(path, nextPage) }
             if (uiState.animeLoadedPath == path) {
                 result.onSuccess { more ->
                     val known = uiState.animeGenreItems.mapTo(HashSet()) { it.cleanSlug }
@@ -920,7 +943,7 @@ private fun HomeTabContent(
             item(key = "row_continue_watching") {
                 Column {
                     SectionHeader(
-                        title = "▶️ Weiterschauen",
+                        title = "🕒 Weiterschauen",
                         subtitle = "${continueWatching.size} Animes im Verlauf"
                     )
                     ScrollLazyRow(
@@ -951,7 +974,7 @@ private fun HomeTabContent(
         if (watchlist.isNotEmpty()) {
             item(key = "row_watchlist_home") {
                 CatalogRowSection(
-                    title = "★ Deine Watchlist",
+                    title = "🔖 Deine Merkliste",
                     items = watchlist,
                     watchlistSlugs = watchlistSlugs,
                     onOpenAnime = onOpenAnime,
@@ -973,11 +996,14 @@ private fun HomeTabContent(
     }
 }
 
-/** Bereits geladene Details für das Titelbild (Hintergrundbild, Beschreibung …), damit nichts doppelt geladen wird. */
-private val heroDetailCache = java.util.concurrent.ConcurrentHashMap<String, AnimeDetail>()
+/**
+ * Bereits geladene Details für das Titelbild (Hintergrundbild, Beschreibung …), damit nichts doppelt geladen
+ * wird. Sie verfallen nach einer Weile, sonst fehlten neue Folgen bis zum Neustart.
+ */
+private val heroDetailCache = TtlCache<AnimeDetail>()
 
 /** TMDB-Bilder je Titel (zusätzlich speichert [TmdbArtwork] sie auf der Platte). */
-private val heroArtworkCache = java.util.concurrent.ConcurrentHashMap<String, TmdbArtwork.Artwork>()
+private val heroArtworkCache = TtlCache<TmdbArtwork.Artwork>()
 
 /** TMDB-Treffer zu einem Titel (aus dem Zwischenspeicher oder neu gesucht). */
 private suspend fun loadTitleArtwork(anime: AnimeCard, detail: AnimeDetail?): TmdbArtwork.Artwork? {
@@ -1222,7 +1248,7 @@ private fun HeroBanner(
         if (detail == null) {
             // Kurz warten: beim Überfahren vieler Karten nur den Titel laden, auf dem man stehen bleibt
             delay(loadDelayMs)
-            detail = runCatching { fetchHeroDetail(slug) }.getOrNull()?.also { heroDetailCache[slug] = it }
+            detail = catchingUnlessCancelled { fetchHeroDetail(slug) }.getOrNull()?.also { heroDetailCache[slug] = it }
         }
         if (artwork == null) artwork = loadTitleArtwork(anime, detail)
     }
@@ -1234,21 +1260,21 @@ private fun HeroBanner(
     var backdropBitmap by remember(candidate) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(candidate) {
         val url = candidate ?: return@LaunchedEffect
-        val bitmap = runCatching { loadCachedImage(url) }.getOrNull() ?: return@LaunchedEffect
+        val bitmap = catchingUnlessCancelled { loadCachedImage(url) }.getOrNull() ?: return@LaunchedEffect
         if (bitmap.width >= bitmap.height * 1.4f) backdropBitmap = bitmap
     }
     val logoUrl = artwork?.logoUrl
     var logoBitmap by remember(logoUrl) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(logoUrl) {
         val url = logoUrl ?: return@LaunchedEffect
-        logoBitmap = runCatching { loadCachedImage(url) }.getOrNull()
+        logoBitmap = catchingUnlessCancelled { loadCachedImage(url) }.getOrNull()
     }
 
     // "Abspielen": Film bzw. zuletzt geschaute Folge (sonst Folge 1) direkt im Vollbild starten
     val playTitle = LocalPlayTitle.current
     val scope = rememberCoroutineScope()
     val progressList by LocalStorage.progressFlow.collectAsState()
-    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug) }
+    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug)?.takeIf { it.canContinue } }
     var isStarting by remember(slug) { mutableStateOf(false) }
     var playError by remember(slug) { mutableStateOf<String?>(null) }
     fun play() {
@@ -1256,15 +1282,15 @@ private fun HeroBanner(
         scope.launch {
             isStarting = true
             playError = null
-            val loaded = detail ?: runCatching { fetchHeroDetail(slug) }.getOrNull()
+            val loaded = detail ?: catchingUnlessCancelled { fetchHeroDetail(slug) }.getOrNull()
                 ?.also { heroDetailCache[slug] = it; detail = it }
+            val language = LocalStorage.preferredLanguage
+            val episode = loaded?.let { TitlePreview.pickEpisode(slug, it, language) }
             isStarting = false
             if (loaded == null) {
                 playError = "Titel konnte nicht geladen werden."
                 return@launch
             }
-            val language = LocalStorage.preferredLanguage
-            val episode = pickEpisodeToPlay(slug, loaded, language)
             if (episode == null) {
                 playError = "Keine Folge gefunden – bitte über „Details“ auswählen."
                 return@launch
@@ -1454,7 +1480,7 @@ private fun HeroBanner(
                         onClick = onOpenDetail
                     )
                     HeroButton(
-                        text = if (isBookmarked) "✓  Auf der Watchlist" else "+  Watchlist",
+                        text = if (isBookmarked) "✓  Auf der Merkliste" else "+  Merkliste",
                         primary = false,
                         onClick = onToggleWatchlist
                     )
@@ -1605,7 +1631,7 @@ private fun TitleInfoPanel(
     var artwork by remember(slug) { mutableStateOf(heroArtworkCache[slug]) }
     LaunchedEffect(slug) {
         if (detail == null) {
-            detail = runCatching { fetchHeroDetail(slug) }.getOrNull()?.also { heroDetailCache[slug] = it }
+            detail = catchingUnlessCancelled { fetchHeroDetail(slug) }.getOrNull()?.also { heroDetailCache[slug] = it }
         }
         // TMDB-Treffer (für die Letterboxd-Bewertung von Filmen)
         if (artwork == null) artwork = loadTitleArtwork(anime, detail)
@@ -1615,7 +1641,7 @@ private fun TitleInfoPanel(
     val playTitle = LocalPlayTitle.current
     val scope = rememberCoroutineScope()
     val progressList by LocalStorage.progressFlow.collectAsState()
-    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug) }
+    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug)?.takeIf { it.canContinue } }
     var isStarting by remember(slug) { mutableStateOf(false) }
     var playError by remember(slug) { mutableStateOf<String?>(null) }
     fun play() {
@@ -1623,15 +1649,15 @@ private fun TitleInfoPanel(
         scope.launch {
             isStarting = true
             playError = null
-            val loaded = detail ?: runCatching { fetchHeroDetail(slug) }.getOrNull()
+            val loaded = detail ?: catchingUnlessCancelled { fetchHeroDetail(slug) }.getOrNull()
                 ?.also { heroDetailCache[slug] = it; detail = it }
+            val language = LocalStorage.preferredLanguage
+            val episode = loaded?.let { TitlePreview.pickEpisode(slug, it, language) }
             isStarting = false
             if (loaded == null) {
                 playError = "Titel konnte nicht geladen werden."
                 return@launch
             }
-            val language = LocalStorage.preferredLanguage
-            val episode = pickEpisodeToPlay(slug, loaded, language)
             if (episode == null) {
                 playError = "Keine Folge gefunden – bitte über „Details“ auswählen."
                 return@launch
@@ -1741,7 +1767,7 @@ private fun TitleInfoPanel(
                     // In der schmalen Kachel nur als runde Symbole
                     TileIconButton(
                         icon = if (isBookmarked) Icons.Filled.Check else Icons.Filled.Add,
-                        description = if (isBookmarked) "Auf der Watchlist" else "Zur Watchlist",
+                        description = if (isBookmarked) "Auf der Merkliste" else "Zur Merkliste",
                         onClick = onToggleWatchlist
                     )
                     TileIconButton(icon = Icons.Outlined.Info, description = "Details", onClick = onOpenDetail)
@@ -1775,19 +1801,6 @@ private fun TileIconButton(icon: ImageVector, description: String, onClick: () -
     ) {
         NavIconButton(icon = icon, description = description, selected = false, onClick = onClick, modifier = Modifier.size(36.dp))
     }
-}
-
-/** Film bzw. zuletzt geschaute Folge (sonst Folge 1) – das, was "Abspielen" startet. */
-private fun pickEpisodeToPlay(slug: String, detail: AnimeDetail, language: LanguageOption): EpisodeItem? {
-    val progress = LocalStorage.getProgressForAnime(slug) ?: return detail.episodes.firstOrNull()
-    return detail.episodes.firstOrNull { it.path == progress.episodePath } ?: EpisodeItem(
-        number = progress.episodeNumber,
-        seasonLabel = progress.seasonLabel,
-        path = progress.episodePath,
-        titleDe = progress.episodeTitle,
-        titleEn = "",
-        languages = listOf(language)
-    )
 }
 
 @Composable
@@ -1848,9 +1861,9 @@ private fun MoviesTabContent(
         }
         isLoading = true
         if (path == "OVERVIEW") {
-            uiState.moviesOverviewSections = runCatching { FilmpalastScraper.fetchHomeSections() }.getOrDefault(emptyList())
+            uiState.moviesOverviewSections = catchingUnlessCancelled { FilmpalastScraper.fetchHomeSections() }.getOrDefault(emptyList())
         } else {
-            val firstPage = runCatching { FilmpalastScraper.fetchCategory(path) }.getOrDefault(emptyList())
+            val firstPage = catchingUnlessCancelled { FilmpalastScraper.fetchCategory(path) }.getOrDefault(emptyList())
             uiState.moviesCategoryItems = firstPage.distinctBy { it.cleanSlug }
             uiState.moviesLoadedPath = path
             uiState.moviesPage = 1
@@ -1867,7 +1880,7 @@ private fun MoviesTabContent(
         isLoadingMore = true
         loadMoreFailed = false
         scope.launch {
-            val result = runCatching { FilmpalastScraper.fetchCategory(path, nextPage) }
+            val result = catchingUnlessCancelled { FilmpalastScraper.fetchCategory(path, nextPage) }
             // Inzwischen andere Kategorie gewählt: Ergebnis verwerfen
             if (uiState.moviesLoadedPath == path) {
                 result.onSuccess { more ->
@@ -1956,9 +1969,9 @@ private fun SeriesTabContent(
         }
         isLoading = true
         if (path == "OVERVIEW") {
-            uiState.seriesOverviewSections = runCatching { SerienStreamScraper.fetchHomeSections() }.getOrDefault(emptyList())
+            uiState.seriesOverviewSections = catchingUnlessCancelled { SerienStreamScraper.fetchHomeSections() }.getOrDefault(emptyList())
         } else {
-            val firstPage = runCatching { SerienStreamScraper.fetchCategory(path) }.getOrDefault(emptyList())
+            val firstPage = catchingUnlessCancelled { SerienStreamScraper.fetchCategory(path) }.getOrDefault(emptyList())
             uiState.seriesCategoryItems = firstPage.distinctBy { it.cleanSlug }
             uiState.seriesLoadedPath = path
             uiState.seriesPage = 1
@@ -1976,7 +1989,7 @@ private fun SeriesTabContent(
         isLoadingMore = true
         loadMoreFailed = false
         scope.launch {
-            val result = runCatching { SerienStreamScraper.fetchCategory(path, nextPage) }
+            val result = catchingUnlessCancelled { SerienStreamScraper.fetchCategory(path, nextPage) }
             // Inzwischen anderes Genre gewählt: Ergebnis verwerfen
             if (uiState.seriesLoadedPath == path) {
                 result.onSuccess { more ->
@@ -2346,14 +2359,14 @@ private fun SearchTabContent(
         coroutineScope {
             if (suggestionMovies.isEmpty()) launch {
                 val loaded = uiState.startTopMovies.ifEmpty {
-                    runCatching { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
+                    catchingUnlessCancelled { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
                 } + uiState.moviesOverviewSections.flatMap { it.items }
                 suggestionMovies = loaded.distinctBy { it.cleanSlug }
                 searchSuggestionMovies = suggestionMovies
             }
             if (suggestionSeries.isEmpty()) launch {
                 val loaded = uiState.startPopularSeries.ifEmpty {
-                    runCatching { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
+                    catchingUnlessCancelled { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
                 } + uiState.seriesOverviewSections.flatMap { it.items }
                 suggestionSeries = loaded.distinctBy { it.cleanSlug }
                 searchSuggestionSeries = suggestionSeries
@@ -2388,16 +2401,16 @@ private fun SearchTabContent(
         // nach Wortanfängen filtern (TitleSearch): "sp" → "Marvel's Spider-Man", "spiderman" → "Spider-Man"
         suspend fun siteSearch(search: suspend (String) -> List<AnimeCard>): List<AnimeCard> = coroutineScope {
             TitleSearch.siteQueries(trimmed)
-                .map { q -> async { runCatching { search(q) }.getOrDefault(emptyList()) } }
+                .map { q -> async { catchingUnlessCancelled { search(q) }.getOrDefault(emptyList()) } }
                 .awaitAll()
                 .flatten()
         }
-        suspend fun animes() = runCatching { AniWorldScraper.searchCatalog(trimmed) }.getOrDefault(emptyList())
+        suspend fun animes() = catchingUnlessCancelled { AniWorldScraper.searchCatalog(trimmed) }.getOrDefault(emptyList())
         suspend fun movies() = TitleSearch.filterAndRank(
             siteSearch { FilmpalastScraper.searchMovies(it) }.filterNot { it.title.contains("*ENGLISH*", ignoreCase = true) || SingleEpisodeTitle.containsMatchIn(it.title) },
             trimmed
         )
-        suspend fun series() = runCatching { SerienStreamScraper.searchSeries(trimmed) }.getOrDefault(emptyList())
+        suspend fun series() = catchingUnlessCancelled { SerienStreamScraper.searchSeries(trimmed) }.getOrDefault(emptyList())
             .withoutStoAnime(stoAnimeSlugs)
 
         val combined = coroutineScope {
@@ -2424,7 +2437,7 @@ private fun SearchTabContent(
                 missing.forEach { card ->
                     launch {
                         val cover = searchCoverCache[card.cleanSlug] ?: slots.withPermit {
-                            runCatching { heroDetailCache[card.cleanSlug] ?: fetchHeroDetail(card.cleanSlug).also { heroDetailCache[card.cleanSlug] = it } }
+                            catchingUnlessCancelled { heroDetailCache[card.cleanSlug] ?: fetchHeroDetail(card.cleanSlug).also { heroDetailCache[card.cleanSlug] = it } }
                                 .getOrNull()?.coverUrl.orEmpty()
                         }.also { if (it.isNotBlank()) searchCoverCache[card.cleanSlug] = it }
                         if (cover.isNotBlank() && uiState.searchQuery.trim() == trimmed) {
@@ -2556,7 +2569,7 @@ private fun SearchTabContent(
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "OK zum Tippen",
+                                text = "Klicken zum Tippen",
                                 color = if (isBoxFocused) AccentCyan else TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -2760,7 +2773,7 @@ private fun GenresTabContent(
 
     LaunchedEffect(selectedGenreKey) {
         isLoading = true
-        uiState.genreItems = runCatching { AniWorldScraper.fetchCategoryOrGenre(selectedGenreKey) }
+        uiState.genreItems = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(selectedGenreKey) }
             .getOrDefault(emptyList())
         isLoading = false
     }
@@ -2848,7 +2861,7 @@ private fun WatchlistTabContent(
     LaunchedEffect(Unit) {
         if (popularLists != null) return@LaunchedEffect
         // Eine mehr laden, falls die eigene Empfehlungsliste darunter ist (sie steht ohnehin oben)
-        runCatching { LetterboxdLists.popularLists(limit = 5).filter { it.path != FeaturedLetterboxdList.PATH }.take(4) }
+        catchingUnlessCancelled { LetterboxdLists.popularLists(limit = 5).filter { it.path != FeaturedLetterboxdList.PATH }.take(4) }
             .onSuccess { popularLists = it; letterboxdPopularListsCache = it }
             .onFailure { popularError = "Letterboxd-Listen nicht erreichbar (${it.message})." }
     }
@@ -2861,7 +2874,7 @@ private fun WatchlistTabContent(
         if (continueWatching.isNotEmpty()) {
             item(key = "wl_continue") {
                 Column {
-                    SectionHeader(title = "▶️ Weiterschauen", subtitle = "${continueWatching.size} Titel")
+                    SectionHeader(title = "🕒 Weiterschauen", subtitle = "${continueWatching.size} Titel")
                     ScrollLazyRow(
                         contentPadding = PaddingValues(horizontal = 36.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp)
@@ -2883,7 +2896,7 @@ private fun WatchlistTabContent(
         item(key = "wl_own") {
             if (watchlist.isNotEmpty()) {
                 CatalogRowSection(
-                    title = "★ Meine Watchlist",
+                    title = "🔖 Meine Merkliste",
                     items = watchlist,
                     watchlistSlugs = watchlistSlugs,
                     onOpenAnime = onOpenAnime,
@@ -2891,9 +2904,9 @@ private fun WatchlistTabContent(
                 )
             } else {
                 Column {
-                    SectionHeader(title = "★ Meine Watchlist")
+                    SectionHeader(title = "🔖 Meine Merkliste")
                     Text(
-                        text = "Noch leer – füge Titel über „+“ in der Info-Kachel oder „+ Watchlist“ hinzu.",
+                        text = "Noch leer – füge Titel über „+“ in der Info-Kachel oder „+ Merkliste“ hinzu.",
                         color = TextSecondary,
                         fontSize = 14.sp,
                         modifier = Modifier.padding(horizontal = 36.dp, vertical = 8.dp)
@@ -3062,7 +3075,7 @@ private fun LetterboxdFilmsRow(
     var checked by remember(cacheKey) { mutableStateOf(0) }
 
     LaunchedEffect(cacheKey) {
-        val list = films ?: runCatching { load() }
+        val list = films ?: catchingUnlessCancelled { load() }
             .onSuccess { letterboxdFilmsCache[cacheKey] = it }
             .getOrElse {
                 error = when (it) {
@@ -3179,7 +3192,7 @@ private fun SettingsTabContent(
                     )
                     Text(
                         text = lbStatus ?: if (lbUser != null && LetterboxdAccount.isListOwner) {
-                            "Filme, die du auf die Watchlist setzt, kommen auch in „${LetterboxdAccount.FeaturedList.NAME}“."
+                            "Filme, die du auf die Merkliste setzt, kommen auch in „${LetterboxdAccount.FeaturedList.NAME}“."
                         } else {
                             "Die Anmeldung läuft auf der echten Letterboxd-Seite; die App sieht dein Passwort nicht."
                         },

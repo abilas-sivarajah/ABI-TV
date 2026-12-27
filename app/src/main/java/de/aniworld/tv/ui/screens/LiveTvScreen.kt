@@ -61,7 +61,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -177,7 +176,7 @@ fun LiveTvScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "LIVE TV & SPORT CHANNELS",
+                        text = "LIVE TV & SPORT",
                         color = LiveRed,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
@@ -853,37 +852,39 @@ fun TvChannelCard(
                     fontWeight = FontWeight.ExtraBold
                 )
             }
-
-            // Quality Badge (oben rechts)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black.copy(alpha = 0.75f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = channel.qualityBadge,
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Sender Name (Favoriten mit Stern)
-        Text(
-            text = if (isFavorite) "★ ${channel.name}" else channel.name,
-            color = if (isFocused) Color.White else TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth()
-        )
+        // Sender Name (Favoriten mit Stern); die Auflösung daneben, auf dem Logo verdeckte sie dessen Ecke
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isFavorite) "★ ${channel.name}" else channel.name,
+                color = if (isFocused) Color.White else TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (channel.qualityBadge.isNotBlank()) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = channel.qualityBadge,
+                    color = TextSecondary,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
     }
 }

@@ -29,7 +29,7 @@ object HdFilmeScraper {
     const val PREFIX = "hdfilme:"
     private const val DEVIDEOSRC_BASE = "https://devideosrc.co"
 
-    private val detailCache = ConcurrentHashMap<String, AnimeDetail>()
+    private val detailCache = TtlCache<AnimeDetail>()
     // Speichert Serien-Hoster-Listen pro Episode-Key ("hdfilme_ep:<imdbId>:<season>:<episode>")
     private val episodeSourcesCache = ConcurrentHashMap<String, List<HosterLink>>()
 
@@ -192,7 +192,7 @@ object HdFilmeScraper {
         detailCache[cacheKey]?.let { return@withContext it }
 
         val fullUrl = "$BASE_URL$relPath"
-        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/")
+        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/", requireSuccess = true)
         val doc = Jsoup.parse(html, BASE_URL)
 
         val title = doc.selectFirst("h1")?.text()?.trim()
@@ -290,7 +290,8 @@ object HdFilmeScraper {
             )
         }
 
-        detailCache[cacheKey] = detail
+        // Ohne abspielbare Folge war es keine Titelseite (z. B. Schutzseite): nicht festhalten
+        if (detail.episodes.any { it.path != "hdfilme_direct:" }) detailCache[cacheKey] = detail
         detail
     }
 
@@ -306,7 +307,7 @@ object HdFilmeScraper {
         selectedSeasonStr: String?
     ): AnimeDetail {
         val serialUrl = "$DEVIDEOSRC_BASE/serial/$imdbId"
-        val (_, serialHtml) = HttpClient.getHtml(serialUrl, "$BASE_URL/")
+        val (_, serialHtml) = HttpClient.getHtml(serialUrl, "$BASE_URL/", requireSuccess = true)
         val serialDoc = Jsoup.parse(serialHtml, DEVIDEOSRC_BASE)
 
         // Token für /api/embed-links extrahieren und alle Episoden-Hoster vorab laden

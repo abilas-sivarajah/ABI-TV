@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
-/** Letterboxd-Benutzer, deren Watchlists im Reiter "Watchlist" angezeigt werden (eigener und andere). */
+/** Letterboxd-Benutzer, deren Watchlists im Reiter "Merkliste" angezeigt werden (eigener und andere). */
 object LetterboxdUsers {
 
     private val gson = Gson()

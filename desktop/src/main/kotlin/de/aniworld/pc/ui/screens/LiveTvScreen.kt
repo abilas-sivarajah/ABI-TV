@@ -66,7 +66,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -184,7 +183,7 @@ fun LiveTvScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "LIVE TV & SPORT CHANNELS",
+                        text = "LIVE TV & SPORT",
                         color = LiveRed,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
@@ -227,7 +226,7 @@ fun LiveTvScreen(
             items(trees, key = { TREE_PREFIX + it.id }) { root ->
                 val isSelected = selectedCategory == TREE_PREFIX + root.id
                 TvFocusableButton(
-                    text = "${root.icon} ${root.title}".trim(),
+                    text = "${tabIcon(root.icon)} ${root.title}".trim(),
                     isSelected = isSelected,
                     isPrimary = isSelected,
                     onClick = {
@@ -243,7 +242,7 @@ fun LiveTvScreen(
             items(LiveTvRepository.CATEGORIES, key = { it.id }) { cat ->
                 val isSelected = selectedCategory == cat.id
                 TvFocusableButton(
-                    text = "${cat.icon} ${cat.title}",
+                    text = "${tabIcon(cat.icon)} ${cat.title}".trim(),
                     isSelected = isSelected,
                     isPrimary = isSelected,
                     onClick = {
@@ -269,7 +268,7 @@ fun LiveTvScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "Deine Liste ist nach Ländern sortiert: " +
-                        trees.filter { it.id.startsWith("iptv:") }.joinToString(" · ") { "${it.icon} ${it.title} (${it.total})" },
+                        trees.filter { it.id.startsWith("iptv:") }.joinToString(" · ") { "${tabIcon(it.icon)} ${it.title} (${it.total})".trim() },
                     color = TextSecondary,
                     fontSize = 13.sp
                 )
@@ -471,7 +470,7 @@ private fun TreeBrowser(
                     level.children.forEach { child ->
                         val selected = child.id == level.selectedId
                         TvFocusableButton(
-                            text = listOf(child.icon, child.title).filter { it.isNotBlank() }.joinToString(" "),
+                            text = listOf(tabIcon(child.icon), child.title).filter { it.isNotBlank() }.joinToString(" "),
                             isSelected = selected,
                             isPrimary = selected,
                             onClick = { onPathChange(path.take(level.depth) + child.id) }
@@ -664,7 +663,11 @@ private fun M3uFolderRow(
     }
 }
 
-/** Eingabefeld für den Link zur eigenen M3U-Liste (Bedienung wie das Suchfeld: OK zum Tippen). */
+/** Windows hat keine Flaggen-Emojis und zeigt stattdessen Buchstaben ("AT") – dann lieber nur der Name. */
+private fun tabIcon(icon: String): String =
+    if (icon.codePoints().anyMatch { it in 0x1F1E6..0x1F1FF }) "" else icon
+
+/** Eingabefeld für den Link zur eigenen M3U-Liste (Bedienung wie das Suchfeld: Klick oder Enter zum Tippen). */
 @Composable
 private fun CustomM3uInput(onSaved: () -> Unit) {
     val window = LocalComposeWindow.current
@@ -793,7 +796,7 @@ private fun CustomM3uInput(onSaved: () -> Unit) {
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "OK zum Tippen",
+                                text = "Klicken zum Tippen",
                                 color = if (isBoxFocused) AccentCyan else TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -923,37 +926,39 @@ fun TvChannelCard(
                     fontWeight = FontWeight.ExtraBold
                 )
             }
-
-            // Quality Badge (oben rechts)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black.copy(alpha = 0.75f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = channel.qualityBadge,
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Sender Name
-        Text(
-            text = channel.name,
-            color = if (isFocused) Color.White else TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth()
-        )
+        // Sender Name; die Auflösung daneben, auf dem Logo verdeckte sie dessen Ecke
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = channel.name,
+                color = if (isFocused) Color.White else TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (channel.qualityBadge.isNotBlank()) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = channel.qualityBadge,
+                    color = TextSecondary,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
     }
 }

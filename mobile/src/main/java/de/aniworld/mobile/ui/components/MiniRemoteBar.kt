@@ -45,6 +45,7 @@ import de.aniworld.mobile.ui.theme.BgSurface
 import de.aniworld.mobile.ui.theme.TextMuted
 import de.aniworld.mobile.ui.theme.TextPrimary
 import de.aniworld.mobile.ui.theme.TextSecondary
+import de.aniworld.tv.data.model.episodeLabel
 
 @Composable
 fun MiniRemoteBar(
@@ -111,7 +112,9 @@ fun MiniRemoteBar(
                         )
                         val epText = when {
                             isLive -> "🔴 Live auf ${connected?.name ?: "TV"}"
-                            s.episodeTitle.isNotBlank() -> "S${s.seasonLabel} E${s.episodeNumber}: ${s.episodeTitle}"
+                            // Filme und Titel aus eigenen Listen haben keine Folge
+                            s.seasonLabel.isBlank() || s.seasonLabel.equals("Film", true) -> "Läuft auf ${connected?.name ?: "TV"}"
+                            s.episodeTitle.isNotBlank() -> "${episodeLabel(s.seasonLabel, s.episodeNumber)}: ${s.episodeTitle}"
                             else -> "Läuft auf ${connected?.name ?: "TV"}"
                         }
                         Text(
@@ -173,7 +176,9 @@ fun MiniRemoteBar(
                         .fillMaxWidth()
                         .height(3.dp),
                     color = AccentCyan,
-                    trackColor = Color.White.copy(alpha = 0.1f)
+                    trackColor = Color.White.copy(alpha = 0.1f),
+                    gapSize = 0.dp,
+                    drawStopIndicator = {}
                 )
             }
         }

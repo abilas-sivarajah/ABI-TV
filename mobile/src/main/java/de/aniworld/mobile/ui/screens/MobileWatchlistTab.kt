@@ -55,6 +55,7 @@ import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.tv.data.remote.LetterboxdLists
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import de.aniworld.tv.platform.LetterboxdAccountAndroid
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -92,7 +93,7 @@ internal fun MobileWatchlistTab(
     LaunchedEffect(Unit) {
         if (popularLists != null) return@LaunchedEffect
         // Eine mehr laden, falls die eigene Empfehlungsliste darunter ist (sie steht ohnehin oben)
-        runCatching { LetterboxdLists.popularLists(limit = 5).filter { it.path != LetterboxdLists.FeaturedList.PATH }.take(4) }
+        catchingUnlessCancelled { LetterboxdLists.popularLists(limit = 5).filter { it.path != LetterboxdLists.FeaturedList.PATH }.take(4) }
             .onSuccess {
                 popularLists = it
                 popularListsCache = it
@@ -110,7 +111,7 @@ internal fun MobileWatchlistTab(
         if (continueWatching.isNotEmpty()) {
             item(key = "wl_continue") {
                 Column {
-                    SectionTitle("▶ Weiterschauen")
+                    SectionTitle("🕒 Weiterschauen")
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -127,14 +128,14 @@ internal fun MobileWatchlistTab(
             if (watchlist.isNotEmpty()) {
                 MobileCatalogRow(
                     rowKey = "wl_own",
-                    title = "★ Meine Merkliste (${watchlist.size})",
+                    title = "🔖 Meine Merkliste (${watchlist.size})",
                     items = watchlist,
                     watchlistSlugs = watchlistSlugs,
                     onShowTitle = onShowTitle
                 )
             } else {
                 Column {
-                    SectionTitle("★ Meine Merkliste")
+                    SectionTitle("🔖 Meine Merkliste")
                     Text(
                         text = "Noch leer – füge Titel über „+“ im Info-Feld hinzu.",
                         color = TextSecondary,
@@ -316,7 +317,7 @@ private fun LetterboxdFilmsRow(
     var checked by remember(cacheKey) { mutableIntStateOf(0) }
 
     LaunchedEffect(cacheKey) {
-        val list = films ?: runCatching { load() }
+        val list = films ?: catchingUnlessCancelled { load() }
             .onSuccess { filmsCache[cacheKey] = it }
             .getOrElse {
                 error = when (it) {

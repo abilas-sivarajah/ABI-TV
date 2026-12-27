@@ -15,7 +15,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Vollständiger Scraper für https://serienstream.to (S.to)
@@ -27,7 +26,7 @@ object SerienStreamScraper {
     const val BASE_URL = "https://serienstream.to"
     const val PREFIX = SerienStreamRef.PREFIX
 
-    private val detailCache = ConcurrentHashMap<String, AnimeDetail>()
+    private val detailCache = TtlCache<AnimeDetail>()
 
     // A–Z-Liste für die Suche: nur eine Abfrage gleichzeitig, leere/fehlgeschlagene Ergebnisse nicht dauerhaft merken
     private val atoZMutex = Mutex()
@@ -123,9 +122,14 @@ object SerienStreamScraper {
         } else {
             baseUrl
         }
-        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/")
-        val doc = Jsoup.parse(html, BASE_URL)
-        return parseSeriesCards(doc)
+        val html = try {
+            HttpClient.getHtml(fullUrl, "$BASE_URL/", requireSuccess = true).second
+        } catch (e: HttpStatusException) {
+            // Hinter der letzten Seite kommt nichts mehr; jeder andere Fehler ist ein Ausfall und keine leere Seite
+            if (page > 1 && e.code == 404) return emptyList()
+            throw e
+        }
+        return parseSeriesCards(Jsoup.parse(html, BASE_URL))
     }
 
     private fun mapKissAsianCategoryPath(raw: String): String = when (raw) {
@@ -219,15 +223,20 @@ object SerienStreamScraper {
                 "$BASE_URL/serie/$cleanSlug/staffel-1"
             }
 
-            var (currentUrl, html) = HttpClient.getHtml(targetPath, "$BASE_URL/")
-            var doc = Jsoup.parse(html, BASE_URL)
+            val firstPage = try {
+                HttpClient.getHtml(targetPath, "$BASE_URL/", requireSuccess = true)
+            } catch (e: HttpStatusException) {
+                if (e.code != 404 || !requestedSeasonPath.isNullOrBlank()) throw e
+                null
+            }
+            var currentUrl = firstPage?.first ?: targetPath
+            var doc = Jsoup.parse(firstPage?.second.orEmpty(), BASE_URL)
 
             // Falls staffel-1 nicht existiert (z.B. nur Filme / staffel-0), Basis-URL laden
             if (doc.select(".episode-row").isEmpty() && requestedSeasonPath.isNullOrBlank()) {
-                val fallback = HttpClient.getHtml("$BASE_URL/serie/$cleanSlug", "$BASE_URL/")
+                val fallback = HttpClient.getHtml("$BASE_URL/serie/$cleanSlug", "$BASE_URL/", requireSuccess = true)
                 currentUrl = fallback.first
-                html = fallback.second
-                doc = Jsoup.parse(html, BASE_URL)
+                doc = Jsoup.parse(fallback.second, BASE_URL)
             }
 
             // Titel
@@ -238,6 +247,8 @@ object SerienStreamScraper {
             // Beschreibung
             val description = doc.selectFirst(".series-description, [itemprop=\"description\"], p.text-white-50")
                 ?.text()?.trim().orEmpty()
+                // Beschriftung des Aufklapp-Knopfs der Webseite
+                .removeSuffix("Mehr anzeigen").trim()
 
             // Cover & Backdrop
             val coverImg = doc.selectFirst("img.img-fluid[data-src*=\"/media/images/channel/\"], img[src*=\"/media/images/channel/\"]")
@@ -333,7 +344,8 @@ object SerienStreamScraper {
                 episodes = episodes
             )
 
-            detailCache[cacheKey] = detail
+            // Leere Ergebnisse (z. B. Schutzseite statt Serie) nicht festhalten
+            if (episodes.isNotEmpty()) detailCache[cacheKey] = detail
             detail
         }
 

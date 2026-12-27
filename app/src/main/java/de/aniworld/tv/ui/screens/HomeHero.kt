@@ -61,6 +61,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -87,6 +88,7 @@ import de.aniworld.tv.data.remote.SerienStreamScraper
 import de.aniworld.tv.data.remote.LetterboxdRatings
 import de.aniworld.tv.data.remote.TitlePreview
 import de.aniworld.tv.data.remote.TmdbArtwork
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
 import de.aniworld.tv.ui.components.TvAnimeCard
 import de.aniworld.tv.ui.components.TvContinueWatchingCard
 import de.aniworld.tv.ui.components.TvFocusableButton
@@ -140,14 +142,28 @@ internal fun StartTabContent(
     LaunchedEffect(reloadKey) {
         if (uiState.startLoaded) return@LaunchedEffect
         isLoading = true
-        coroutineScope {
-            val movies = async { runCatching { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList()) }
-            val series = async { runCatching { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList()) }
-            uiState.startTopMovies = movies.await().distinctBy { it.cleanSlug }.take(24)
-            uiState.startPopularSeries = series.await().distinctBy { it.cleanSlug }.take(24)
+        // Fällt eine der beiden Quellen aus, erscheint die andere Reihe trotzdem; die fehlende wird nach
+        // kurzer Zeit (und beim nächsten Öffnen der Startseite) nochmal geladen
+        for (waitMs in TitlePreview.START_RETRY_DELAYS_MS) {
+            delay(waitMs)
+            coroutineScope {
+                val movies = async {
+                    uiState.startTopMovies.ifEmpty {
+                        catchingUnlessCancelled { FilmpalastScraper.fetchCategory("/movies/top") }.getOrDefault(emptyList())
+                    }
+                }
+                val series = async {
+                    uiState.startPopularSeries.ifEmpty {
+                        catchingUnlessCancelled { SerienStreamScraper.fetchCategory("/beliebte-serien") }.getOrDefault(emptyList())
+                    }
+                }
+                uiState.startTopMovies = movies.await().distinctBy { it.cleanSlug }.take(24)
+                uiState.startPopularSeries = series.await().distinctBy { it.cleanSlug }.take(24)
+            }
+            uiState.startLoaded = uiState.startTopMovies.isNotEmpty() && uiState.startPopularSeries.isNotEmpty()
+            isLoading = false
+            if (uiState.startLoaded) break
         }
-        uiState.startLoaded = uiState.startTopMovies.isNotEmpty() || uiState.startPopularSeries.isNotEmpty()
-        isLoading = false
     }
 
     // Beliebte Animes: die Reihe "Beliebt bei AniWorld" der AniWorld-Startseite
@@ -215,7 +231,7 @@ internal fun StartTabContent(
             item(key = "start_continue_watching") {
                 Column {
                     SectionHeader(
-                        title = "▶️ Weiterschauen",
+                        title = "🕒 Weiterschauen",
                         subtitle = "${continueWatching.size} Titel im Verlauf"
                     )
                     LazyRow(
@@ -387,16 +403,19 @@ internal fun HeroCarousel(
         }
 
         if (items.size > 1) {
+            // Von oben oder unten kommend landet der Fokus auf "Abspielen"; die Pfeile sind erst von
+            // den Knöpfen aus nach links und rechts erreichbar
+            val arrowFocus = Modifier.focusProperties { canFocus = hasFocusInside }
             HeroArrow(
                 icon = Icons.Filled.ChevronLeft,
                 description = "Vorheriger Vorschlag",
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp),
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp).then(arrowFocus),
                 onClick = { previous() }
             )
             HeroArrow(
                 icon = Icons.Filled.ChevronRight,
                 description = "Nächster Vorschlag",
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp),
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp).then(arrowFocus),
                 onClick = { next() }
             )
             Row(
@@ -472,7 +491,7 @@ private fun HeroBanner(
     val playTitle = LocalPlayTitle.current
     val scope = rememberCoroutineScope()
     val progressList by LocalStorage.progressFlow.collectAsState()
-    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug) }
+    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug)?.takeIf { it.canContinue } }
     var isStarting by remember(slug) { mutableStateOf(false) }
     var playError by remember(slug) { mutableStateOf<String?>(null) }
 
@@ -671,7 +690,7 @@ private fun HeroBanner(
                         onClick = onOpenDetail
                     )
                     HeroButton(
-                        text = if (isBookmarked) "Auf der Watchlist" else "Watchlist",
+                        text = if (isBookmarked) "Auf der Merkliste" else "Merkliste",
                         icon = if (isBookmarked) Icons.Filled.Check else Icons.Filled.Add,
                         primary = false,
                         onClick = onToggleWatchlist
@@ -855,7 +874,7 @@ internal fun TitleInfoPanel(
     val playTitle = LocalPlayTitle.current
     val scope = rememberCoroutineScope()
     val progressList by LocalStorage.progressFlow.collectAsState()
-    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug) }
+    val savedProgress = remember(progressList, slug) { LocalStorage.getProgressForAnime(slug)?.takeIf { it.canContinue } }
     var isStarting by remember(slug) { mutableStateOf(false) }
     var playError by remember(slug) { mutableStateOf<String?>(null) }
 
@@ -986,7 +1005,7 @@ internal fun TitleInfoPanel(
                     )
                     TileIconButton(
                         icon = if (isBookmarked) Icons.Filled.Check else Icons.Filled.Add,
-                        description = if (isBookmarked) "Auf der Watchlist" else "Zur Watchlist",
+                        description = if (isBookmarked) "Auf der Merkliste" else "Zur Merkliste",
                         onClick = onToggleWatchlist
                     )
                     TileIconButton(icon = Icons.Outlined.Info, description = "Details", onClick = onOpenDetail)
