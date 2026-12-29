@@ -15,15 +15,18 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import de.aniworld.pc.platform.AppDirs
 import de.aniworld.tv.data.remote.HttpClient
-import kotlinx.coroutines.CompletableDeferred
+import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Ersatz für Coils AsyncImage: lädt Cover über OkHttp, dekodiert mit Skia und hält sie
@@ -48,7 +51,7 @@ fun AsyncImage(
             onError?.invoke(IllegalArgumentException("Keine Bild-Adresse"))
             return@LaunchedEffect
         }
-        runCatching { ImageCache.load(url) }
+        catchingUnlessCancelled { ImageCache.load(url) }
             .onSuccess { bitmap = it }
             .onFailure { onError?.invoke(it) }
     }
@@ -80,7 +83,14 @@ private object ImageCache {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean =
             size > MAX_MEMORY_ENTRIES
     }
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap>>()
+
+    /** Läuft unabhängig davon, wer das Bild zuerst wollte: Scrollt der weg, bekommen es die anderen trotzdem. */
+    private class Download(val job: Deferred<ImageBitmap>) {
+        var waiting = 0
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = HashMap<String, Download>()
     private val downloads = Semaphore(6)
     private val diskDir by lazy { File(AppDirs.cacheDir, "images").apply { mkdirs() } }
 
@@ -88,21 +98,25 @@ private object ImageCache {
 
     suspend fun load(url: String): ImageBitmap {
         peek(url)?.let { return it }
-        val own = CompletableDeferred<ImageBitmap>()
-        val existing = inFlight.putIfAbsent(url, own)
-        if (existing != null) return existing.await()
+        val download = synchronized(inFlight) {
+            inFlight.getOrPut(url) { Download(scope.async(start = CoroutineStart.LAZY) { fetch(url) }) }
+                .also { it.waiting++ }
+        }
         try {
-            val bitmap = withContext(Dispatchers.IO) { decode(readBytes(url)) }
-            synchronized(memory) { memory[url] = bitmap }
-            own.complete(bitmap)
-            return bitmap
-        } catch (e: Throwable) {
-            own.completeExceptionally(e)
-            throw e
+            return download.job.await()
         } finally {
-            inFlight.remove(url)
+            synchronized(inFlight) {
+                // Niemand wartet mehr: fertig oder alle weggescrollt, dann den Platz in der Schlange freigeben
+                if (--download.waiting == 0) {
+                    inFlight.remove(url)
+                    download.job.cancel()
+                }
+            }
         }
     }
+
+    private suspend fun fetch(url: String): ImageBitmap =
+        decode(readBytes(url)).also { synchronized(memory) { memory[url] = it } }
 
     private suspend fun readBytes(url: String): ByteArray {
         val file = File(diskDir, sha1(url))
@@ -116,9 +130,10 @@ private object ImageCache {
             }
         }
         runCatching {
-            val tmp = File(diskDir, "${file.name}.tmp")
+            // Eigener Name je Download: Ein abgebrochener kann noch schreiben, während derselbe neu beginnt
+            val tmp = File.createTempFile(file.name, ".tmp", diskDir)
             tmp.writeBytes(bytes)
-            tmp.renameTo(file)
+            if (!tmp.renameTo(file)) tmp.delete()
         }
         return bytes
     }

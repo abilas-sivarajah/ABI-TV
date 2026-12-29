@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +49,13 @@ object UpdateManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var downloadJob: Job? = null
     private var pendingApk: File? = null
+
+    /** Die Rückfrage des Systems ist offen; ob sie bestätigt wird, erfährt die App nicht in jedem Fall. */
+    @Volatile
+    private var awaitingConfirmation = false
+    private var unconfirmedJob: Job? = null
+    /** So lange nach der Rückkehr warten, ob doch noch ein Ergebnis kommt. */
+    private const val UNCONFIRMED_DELAY_MS = 5_000L
 
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
@@ -250,11 +258,33 @@ object UpdateManager {
         }
     }
 
-    /** Aus onResume aufrufen: setzt die Installation fort, nachdem der Nutzer die Berechtigung erteilt hat. */
+    /**
+     * Aus onResume aufrufen: setzt die Installation fort, nachdem der Nutzer die Berechtigung erteilt hat, und bietet
+     * einen neuen Versuch an, wenn er die Rückfrage des Systems offen gelassen hat.
+     */
     fun resumePendingInstall(context: Context) {
         val apk = pendingApk ?: return
-        if (_state.value == UpdateState.NeedsInstallPermission && canInstallPackages(context)) {
-            scope.launch { installApk(context.applicationContext, apk) }
+        when (_state.value) {
+            UpdateState.NeedsInstallPermission -> if (canInstallPackages(context)) {
+                scope.launch { installApk(context.applicationContext, apk) }
+            }
+            UpdateState.Installing -> if (awaitingConfirmation) offerRetryIfUnconfirmed()
+            else -> Unit
+        }
+    }
+
+    /**
+     * Wer die Rückfrage mit Home verlässt, bekommt vom System kein Ergebnis: Ohne das bliebe es für immer bei
+     * "Installation läuft". Wurde sie gerade bestätigt, beendet das System die App ohnehin gleich.
+     */
+    private fun offerRetryIfUnconfirmed() {
+        unconfirmedJob?.cancel()
+        unconfirmedJob = scope.launch {
+            delay(UNCONFIRMED_DELAY_MS)
+            _state.compareAndSet(
+                UpdateState.Installing,
+                UpdateState.Failed("Die Installation wurde noch nicht bestätigt. Starte sie erneut und bestätige die Rückfrage des Systems.")
+            )
         }
     }
 
@@ -379,6 +409,8 @@ object UpdateManager {
      * Ab Android 12 kann sich die App so auch ohne Rückfrage selbst aktualisieren.
      */
     private fun installApk(context: Context, apk: File) {
+        unconfirmedJob?.cancel()
+        awaitingConfirmation = false
         _state.value = UpdateState.Installing
         val installer = context.packageManager.packageInstaller
         // Reste früherer, nicht abgeschlossener Versuche verwerfen
@@ -416,6 +448,11 @@ object UpdateManager {
                 "Installation konnte nicht gestartet werden: ${e.localizedMessage ?: e.javaClass.simpleName}"
             )
         }
+    }
+
+    /** Das System fragt den Nutzer, ob installiert werden soll. */
+    internal fun onConfirmationRequested() {
+        awaitingConfirmation = true
     }
 
     internal fun onInstallStatus(status: Int, systemMessage: String?) {
@@ -458,6 +495,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
                 UpdateManager.onInstallStatus(PackageInstaller.STATUS_FAILURE, "Bestätigungsdialog fehlt")
                 return
             }
+            UpdateManager.onConfirmationRequested()
             try {
                 context.startActivity(confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (e: Exception) {

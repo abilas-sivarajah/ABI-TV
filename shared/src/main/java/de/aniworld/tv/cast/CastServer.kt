@@ -286,13 +286,17 @@ object CastServer {
                             val headers = obj.getAsJsonObject("headers")?.entrySet()
                                 ?.associate { (key, value) -> key to value.asString }
                                 .orEmpty()
-                            host.handleLiveCommand(
+                            val started = host.handleLiveCommand(
                                 channelName = obj.get("channelName")?.asString.orEmpty(),
                                 streamUrl = streamUrl,
                                 logoUrl = obj.get("logoUrl")?.asString.orEmpty(),
                                 headers = headers
                             )
-                            sendJson(out, 200, "OK", JsonObject().apply { addProperty("success", true) }.toString())
+                            if (started) {
+                                sendJson(out, 200, "OK", JsonObject().apply { addProperty("success", true) }.toString())
+                            } else {
+                                sendJson(out, 503, "Service Unavailable", errorJson("app_not_visible"))
+                            }
                             return
                         }
                         val cmd = PlayCommand(
@@ -325,7 +329,10 @@ object CastServer {
                                 )
                             )
                         }
-                        host.handlePlayCommand(cmd)
+                        if (!host.handlePlayCommand(cmd)) {
+                            sendJson(out, 503, "Service Unavailable", errorJson("app_not_visible"))
+                            return
+                        }
                         val resp = JsonObject().apply {
                             addProperty("success", true)
                             addProperty("message", "Playback gestartet auf TV")

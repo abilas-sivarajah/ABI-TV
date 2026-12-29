@@ -54,7 +54,9 @@ fun AppTitleBar(icon: Painter?, onClose: () -> Unit) {
     val isMaximized = windowState.placement == WindowPlacement.Maximized
 
     fun toggleMaximize() {
-        windowState.placement = if (isMaximized) WindowPlacement.Floating else WindowPlacement.Maximized
+        // Frisch lesen: Der Doppelklick unten behält diese Funktion vom ersten Aufbau
+        windowState.placement =
+            if (windowState.placement == WindowPlacement.Maximized) WindowPlacement.Floating else WindowPlacement.Maximized
     }
 
     Row(

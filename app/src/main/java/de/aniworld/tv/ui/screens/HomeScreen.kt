@@ -99,6 +99,8 @@ import de.aniworld.tv.data.remote.TitlePreview
 import de.aniworld.tv.data.remote.withoutStoAnime
 import de.aniworld.tv.data.remote.StoAnimeFilter
 import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
+import de.aniworld.tv.data.remote.orThrowIfNothingLoaded
 import de.aniworld.tv.data.update.AppRelease
 import de.aniworld.tv.data.update.UpdateCheckResult
 import de.aniworld.tv.data.update.UpdateManager
@@ -213,7 +215,7 @@ fun HomeScreen(
     val expandedTitle = remember { ExpandedTitleState() }
     // Beim Reiterwechsel ein offenes Info-Feld schließen
     LaunchedEffect(uiState.activeTab) { expandedTitle.key = null }
-    var preferredLang by remember { mutableStateOf(LocalStorage.preferredLanguage) }
+    val preferredLang by LocalStorage.preferredLanguageFlow.collectAsState()
     val activeTabFocusRequester = remember { FocusRequester() }
 
     val watchlist by LocalStorage.watchlistFlow.collectAsState()
@@ -279,7 +281,6 @@ fun HomeScreen(
                     LanguageOption.ENG_SUB -> LanguageOption.GER_DUB
                 }
                 LocalStorage.preferredLanguage = next
-                preferredLang = next
             }
         )
 
@@ -354,7 +355,6 @@ fun HomeScreen(
                             LanguageOption.ENG_SUB -> LanguageOption.GER_DUB
                         }
                         LocalStorage.preferredLanguage = next
-                        preferredLang = next
                     },
                     onUpdateFound = onUpdateFound
                 )
@@ -492,6 +492,7 @@ private fun AnimeTabContent(
     val scope = rememberCoroutineScope()
     var lastGenre by remember { mutableStateOf(uiState.animeLoadedPath ?: AnimeGenres.first().first) }
     var genreLoading by remember { mutableStateOf(false) }
+    var genreError by remember { mutableStateOf<String?>(null) }
     var genreReloadKey by remember { mutableStateOf(0) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreFailed by remember { mutableStateOf(false) }
@@ -505,7 +506,9 @@ private fun AnimeTabContent(
             return@LaunchedEffect
         }
         genreLoading = true
-        val firstPage = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(selectedPath) }.getOrDefault(emptyList())
+        val loaded = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(selectedPath) }
+        genreError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+        val firstPage = loaded.getOrDefault(emptyList())
         uiState.animeGenreItems = firstPage.distinctBy { it.cleanSlug }
         uiState.animeLoadedPath = selectedPath
         uiState.animePage = 1
@@ -570,7 +573,7 @@ private fun AnimeTabContent(
         items = uiState.animeGenreItems,
         isLoading = genreLoading || uiState.animeLoadedPath != selectedPath,
         loadingText = "Lade Animes von AniWorld...",
-        emptyText = "Keine Animes gefunden. AniWorld ist gerade nicht erreichbar.",
+        emptyText = genreError ?: "Keine Animes gefunden.",
         onRetry = { genreReloadKey++ },
         watchlistSlugs = watchlistSlugs,
         onOpenAnime = onOpenAnime,
@@ -766,6 +769,7 @@ private fun MoviesTabContent(
     }
 
     var isLoading by remember { mutableStateOf(needsLoad(selectedCategoryPath)) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreFailed by remember { mutableStateOf(false) }
@@ -778,9 +782,13 @@ private fun MoviesTabContent(
         }
         isLoading = true
         if (path == "OVERVIEW") {
-            uiState.moviesOverviewSections = catchingUnlessCancelled { FilmpalastScraper.fetchHomeSections() }.getOrDefault(emptyList())
+            val loaded = catchingUnlessCancelled { FilmpalastScraper.fetchHomeSections() }
+            loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+            uiState.moviesOverviewSections = loaded.getOrDefault(emptyList())
         } else {
-            val firstPage = catchingUnlessCancelled { FilmpalastScraper.fetchCategory(path) }.getOrDefault(emptyList())
+            val loaded = catchingUnlessCancelled { FilmpalastScraper.fetchCategory(path) }
+            loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+            val firstPage = loaded.getOrDefault(emptyList())
             uiState.moviesCategoryItems = firstPage.distinctBy { it.cleanSlug }
             uiState.moviesLoadedPath = path
             uiState.moviesPage = 1
@@ -825,7 +833,7 @@ private fun MoviesTabContent(
         isLoading = isLoading ||
             (selectedCategoryPath != "OVERVIEW" && uiState.moviesLoadedPath != selectedCategoryPath),
         loadingText = "Lade Filme von Filmpalast...",
-        emptyText = "Keine Filme gefunden. Filmpalast ist gerade nicht erreichbar.",
+        emptyText = loadError ?: "Keine Filme gefunden.",
         onRetry = { reloadKey++ },
         watchlist = watchlist,
         onOpenAnime = onOpenAnime,
@@ -866,6 +874,7 @@ private fun SeriesTabContent(
     }
 
     var isLoading by remember { mutableStateOf(needsLoad(selectedCategoryPath)) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreFailed by remember { mutableStateOf(false) }
@@ -878,9 +887,13 @@ private fun SeriesTabContent(
         }
         isLoading = true
         if (path == "OVERVIEW") {
-            uiState.seriesOverviewSections = catchingUnlessCancelled { SerienStreamScraper.fetchHomeSections() }.getOrDefault(emptyList())
+            val loaded = catchingUnlessCancelled { SerienStreamScraper.fetchHomeSections() }
+            loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+            uiState.seriesOverviewSections = loaded.getOrDefault(emptyList())
         } else {
-            val firstPage = catchingUnlessCancelled { SerienStreamScraper.fetchCategory(path) }.getOrDefault(emptyList())
+            val loaded = catchingUnlessCancelled { SerienStreamScraper.fetchCategory(path) }
+            loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+            val firstPage = loaded.getOrDefault(emptyList())
             uiState.seriesCategoryItems = firstPage.distinctBy { it.cleanSlug }
             uiState.seriesLoadedPath = path
             uiState.seriesPage = 1
@@ -932,7 +945,7 @@ private fun SeriesTabContent(
         isLoading = isLoading ||
             (selectedCategoryPath != "OVERVIEW" && uiState.seriesLoadedPath != selectedCategoryPath),
         loadingText = "Lade Serien...",
-        emptyText = "Keine Serien gefunden.",
+        emptyText = loadError ?: "Keine Serien gefunden.",
         onRetry = { reloadKey++ },
         watchlist = watchlist,
         onOpenAnime = onOpenAnime,
@@ -1303,6 +1316,9 @@ private fun SearchTabContent(
     val results = uiState.searchResults
     val searchScope = uiState.searchScope
     var isSearching by remember { mutableStateOf(false) }
+    // Ausfall statt "keine Treffer": Dann ist nicht sicher, dass es den Titel nicht gibt
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var searchRetry by remember { mutableStateOf(0) }
     val watchlistSlugs = remember(watchlist) { watchlist.map { it.cleanSlug }.toSet() }
     val stoAnimeSlugs by StoAnimeFilter.slugs.collectAsState()
 
@@ -1341,8 +1357,9 @@ private fun SearchTabContent(
         }.filter { it.coverUrl.isNotBlank() }
     }
 
-    LaunchedEffect(query, searchScope) {
+    LaunchedEffect(query, searchScope, searchRetry) {
         val trimmed = query.trim()
+        searchError = null
         if (trimmed.length < 2) {
             uiState.searchResults = emptyList()
             isSearching = false
@@ -1355,31 +1372,36 @@ private fun SearchTabContent(
         // nach Wortanfängen filtern (TitleSearch): "sp" → "Marvel's Spider-Man", "spiderman" → "Spider-Man"
         suspend fun siteSearch(search: suspend (String) -> List<AnimeCard>): List<AnimeCard> = coroutineScope {
             TitleSearch.siteQueries(trimmed)
-                .map { q -> async { catchingUnlessCancelled { search(q) }.getOrDefault(emptyList()) } }
+                .map { q -> async { catchingUnlessCancelled { search(q) } } }
                 .awaitAll()
+                .orThrowIfNothingLoaded()
                 .flatten()
         }
-        suspend fun animes() = catchingUnlessCancelled { AniWorldScraper.searchCatalog(trimmed) }.getOrDefault(emptyList())
+        suspend fun animes() = AniWorldScraper.searchCatalog(trimmed)
         suspend fun movies() = TitleSearch.filterAndRank(
             siteSearch { FilmpalastScraper.searchMovies(it) }.filterNot { it.title.contains("*ENGLISH*", ignoreCase = true) || SingleEpisodeTitle.containsMatchIn(it.title) },
             trimmed
         )
-        suspend fun series() = catchingUnlessCancelled { SerienStreamScraper.searchSeries(trimmed) }.getOrDefault(emptyList())
-            .withoutStoAnime(stoAnimeSlugs)
+        suspend fun series() = SerienStreamScraper.searchSeries(trimmed).withoutStoAnime(stoAnimeSlugs)
 
-        val combined = coroutineScope {
-            when (searchScope) {
-                SearchScope.ANIMES -> animes()
-                SearchScope.SERIES -> series()
-                SearchScope.MOVIES -> movies()
-                SearchScope.ALL -> {
-                    val a = async { animes() }
-                    val sr = async { series() }
-                    val m = async { movies() }
-                    TitleSearch.filterAndRank(m.await() + sr.await() + a.await(), trimmed)
+        val found = catchingUnlessCancelled {
+            coroutineScope {
+                when (searchScope) {
+                    SearchScope.ANIMES -> animes()
+                    SearchScope.SERIES -> series()
+                    SearchScope.MOVIES -> movies()
+                    SearchScope.ALL -> {
+                        val a = async { catchingUnlessCancelled { animes() } }
+                        val sr = async { catchingUnlessCancelled { series() } }
+                        val m = async { catchingUnlessCancelled { movies() } }
+                        val bySource = listOf(m.await(), sr.await(), a.await()).orThrowIfNothingLoaded()
+                        TitleSearch.filterAndRank(bySource.flatten(), trimmed)
+                    }
                 }
             }
         }
+        searchError = found.exceptionOrNull()?.let(::loadErrorMessage)
+        val combined = found.getOrDefault(emptyList())
         uiState.searchResults = combined.distinctBy { it.cleanSlug }.take(60)
         isSearching = false
 
@@ -1599,6 +1621,8 @@ private fun SearchTabContent(
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AccentCyan)
             }
+        } else if (query.trim().length >= 2 && searchError != null) {
+            CatalogEmpty(text = searchError.orEmpty(), onRetry = { searchRetry++ })
         } else if (query.trim().length >= 2 && results.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
@@ -1738,12 +1762,14 @@ private fun GenresTabContent(
     val selectedGenreKey = uiState.selectedGenreKey
     val items = uiState.genreItems
     var isLoading by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     val watchlistSlugs = remember(watchlist) { watchlist.map { it.cleanSlug }.toSet() }
 
     LaunchedEffect(selectedGenreKey) {
         isLoading = true
-        uiState.genreItems = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(selectedGenreKey) }
-            .getOrDefault(emptyList())
+        val loaded = catchingUnlessCancelled { AniWorldScraper.fetchCategoryOrGenre(selectedGenreKey) }
+        loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+        uiState.genreItems = loaded.getOrDefault(emptyList())
         isLoading = false
     }
 
@@ -1778,7 +1804,7 @@ private fun GenresTabContent(
             } else if (items.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Keine Einträge in dieser Kategorie gefunden.",
+                        text = loadError ?: "Keine Einträge in dieser Kategorie gefunden.",
                         color = TextSecondary,
                         fontSize = 15.sp
                     )

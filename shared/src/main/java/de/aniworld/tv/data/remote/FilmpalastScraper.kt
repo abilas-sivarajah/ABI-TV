@@ -8,6 +8,7 @@ import de.aniworld.tv.data.model.HosterLink
 import de.aniworld.tv.data.model.LanguageOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -128,17 +129,12 @@ object FilmpalastScraper {
     }
 
     suspend fun fetchHomeSections(): List<CatalogSection> = coroutineScope {
-        val topDeferred = async { fetchCategory("/movies/top", page = 1) }
-        val newDeferred = async { fetchCategory("/movies/new", page = 1) }
-        val actionDeferred = async { fetchCategory("/search/genre/Action", page = 1) }
-        val thrillerDeferred = async { fetchCategory("/search/genre/Krimi", page = 1) }
-        val comedyDeferred = async { fetchCategory("/search/genre/Komödie", page = 1) }
-
-        val top = topDeferred.await()
-        val newMovies = newDeferred.await()
-        val action = actionDeferred.await()
-        val thriller = thrillerDeferred.await()
-        val comedy = comedyDeferred.await()
+        // Fällt eine Reihe aus, bleiben die anderen; erst wenn nichts geladen ist, kommt der Fehler weiter
+        val (top, newMovies, action, thriller, comedy) = listOf(
+            "/movies/top", "/movies/new", "/search/genre/Action", "/search/genre/Krimi", "/search/genre/Komödie"
+        ).map { path -> async { catchingUnlessCancelled { fetchCategory(path, page = 1) } } }
+            .awaitAll()
+            .orThrowIfNothingLoaded()
 
         val sections = mutableListOf<CatalogSection>()
         if (top.isNotEmpty()) {
@@ -166,9 +162,8 @@ object FilmpalastScraper {
         }
 
         val url = buildPageUrl(categoryPath, page)
-        val doc = runCatching { fetchDoc(url) }.getOrNull() ?: return emptyList()
-
-        val items = doc.select("article").mapNotNull { parseArticle(it) }
+        // Hinter der letzten Seite kommt nichts mehr; auf Seite 1 ist auch 404 ein Fehler
+        val items = if (page > 1) emptyOn404 { fetchArticles(url) } else fetchArticles(url)
         if (items.isNotEmpty()) {
             categoryCache[cacheKey] = items
         }
@@ -272,7 +267,8 @@ object FilmpalastScraper {
             async { fetchHdFilmeHosters(title, cached.years) }
         }
 
-        val doc = runCatching { fetchDoc("$BASE_URL$path") }.getOrNull()
+        val page = catchingUnlessCancelled { fetchDoc("$BASE_URL$path") }
+        val doc = page.getOrNull()
         val own = doc?.let { parseStreamLinks(it) }.orEmpty()
         val fallback = earlyFallback?.await()
             ?: doc?.let { d ->
@@ -281,6 +277,8 @@ object FilmpalastScraper {
 
         // sortedBy ist stabil: bei gleichem Rang kommen die Filmpalast-Hoster zuerst
         (own + fallback).distinctBy { it.redirectPath }.sortedBy { hosterRank(it) }
+            // Auch sonst nichts gefunden: den Ausfall melden, nicht "keine Streams"
+            .ifEmpty { page.getOrThrow(); emptyList() }
     }
 
     // Zuverlässig abspielbare Hoster zuerst, Captcha-geschützte (Mixdrop, Doodstream) zuletzt.
@@ -359,8 +357,9 @@ object FilmpalastScraper {
         // URLEncoder macht aus Leerzeichen "+", Filmpalast erwartet im Pfad aber %20 (sonst 0 Treffer)
         val encoded = runCatching { URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20") }
             .getOrDefault(trimmed)
-        val url = "$BASE_URL/search/title/$encoded"
-        val doc = runCatching { fetchDoc(url) }.getOrNull() ?: return emptyList()
-        return doc.select("article").mapNotNull { parseArticle(it) }
+        return emptyOn404 { fetchArticles("$BASE_URL/search/title/$encoded") }
     }
+
+    private suspend fun fetchArticles(url: String): List<AnimeCard> =
+        fetchDoc(url).select("article").mapNotNull { parseArticle(it) }
 }

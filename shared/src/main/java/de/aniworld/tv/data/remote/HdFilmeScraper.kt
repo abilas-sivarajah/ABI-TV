@@ -6,182 +6,173 @@ import de.aniworld.tv.data.model.AnimeCard
 import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.CatalogSection
 import de.aniworld.tv.data.model.EpisodeItem
+import de.aniworld.tv.data.model.HdFilmeRef
 import de.aniworld.tv.data.model.HosterLink
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.SeasonLink
+import de.aniworld.tv.data.model.hasPlayableEpisodes
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
-import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Vollständiger Parser & Resolver für https://hd-filme.one/ (Filme & Serien)
+ * Vollständiger Parser & Resolver für https://hd-filme.stream/ (Filme & Serien; früher hd-filme.one, dessen
+ * Adressen dorthin weiterleiten)
  * inkl. DeVideoSRC-API (/api/resolve & /api/embed-links).
  */
 object HdFilmeScraper {
 
-    const val BASE_URL = "https://hd-filme.one"
-    const val PREFIX = "hdfilme:"
+    const val BASE_URL = "https://hd-filme.stream"
+    const val PREFIX = HdFilmeRef.PREFIX
     private const val DEVIDEOSRC_BASE = "https://devideosrc.co"
+    private const val MOVIE_PATH = "/filme1/"
+    private const val SERIES_PATH = "/serie/"
 
     private val detailCache = TtlCache<AnimeDetail>()
-    // Speichert Serien-Hoster-Listen pro Episode-Key ("hdfilme_ep:<imdbId>:<season>:<episode>")
-    private val episodeSourcesCache = ConcurrentHashMap<String, List<HosterLink>>()
+    // Hoster-Listen pro Folge ("hdfilme_tv:<imdbId>:<season>:<episode>"); verfallen, weil die Adressen nur eine Zeit lang gelten
+    private val episodeSourcesCache = TtlCache<List<HosterLink>>()
 
     val CATEGORIES: List<Pair<String, String>> = listOf(
-        "/filme1/" to "🎬 Alle Filme (Neu)",
-        "/kinofilme/" to "🍿 Aktuelle Kinofilme",
-        "/serien/" to "📺 Beliebte Serien",
-        "/action/" to "💥 Action",
-        "/thriller/" to "🔪 Thriller",
-        "/horror/" to "👻 Horror",
-        "/komodie/" to "😂 Komödie",
-        "/sci-fi/" to "🚀 Sci-Fi",
-        "/drama/" to "🎭 Drama",
-        "/abenteuer/" to "🗺️ Abenteuer",
-        "/fantasy/" to "🪄 Fantasy",
-        "/krimi/" to "🕵️ Krimi",
-        "/mystery/" to "🔍 Mystery",
-        "/romantik/" to "❤️ Romantik",
-        "/animation/" to "✨ Animation",
-        "/familie/" to "👨‍👩‍👧 Familie"
+        "/filme1" to "🎬 Alle Filme (Neu)",
+        "/kinofilme" to "🍿 Aktuelle Kinofilme",
+        "/serien" to "📺 Beliebte Serien",
+        "/genre/action" to "💥 Action",
+        "/genre/thriller" to "🔪 Thriller",
+        "/genre/horror" to "👻 Horror",
+        "/genre/komoedie" to "😂 Komödie",
+        "/genre/science-fiction" to "🚀 Sci-Fi",
+        "/genre/drama" to "🎭 Drama",
+        "/genre/abenteuer" to "🗺️ Abenteuer",
+        "/genre/fantasy" to "🪄 Fantasy",
+        "/genre/krimi" to "🕵️ Krimi",
+        "/genre/mystery" to "🔍 Mystery",
+        "/genre/liebesfilm" to "❤️ Romantik",
+        "/genre/animation" to "✨ Animation",
+        "/genre/familie" to "👨‍👩‍👧 Familie"
     )
 
-    fun isHdFilmeSlug(slugOrPath: String): Boolean =
-        slugOrPath.startsWith(PREFIX) || slugOrPath.contains("hd-filme.one")
+    fun isHdFilmeSlug(slugOrPath: String): Boolean = HdFilmeRef.matches(slugOrPath)
 
-    fun toRelativePath(slugOrPath: String): String {
-        val raw = slugOrPath.removePrefix(PREFIX).removePrefix(BASE_URL).trim()
-        return if (raw.startsWith("/")) raw else "/$raw"
-    }
+    fun toRelativePath(slugOrPath: String): String = HdFilmeRef.relativePath(slugOrPath)
 
     /**
      * Lädt die Startseiten-Sektionen für den Tab „🎬 Filme & Serien“,
      * inklusive des vom Nutzer gewünschten Films „Obsession - Du sollst mich lieben“ als Direkt-Highlight.
      */
     suspend fun fetchHomeSections(): List<CatalogSection> = withContext(Dispatchers.IO) {
-        val sections = mutableListOf<CatalogSection>()
-
         val featuredObsession = AnimeCard(
-            slug = "${PREFIX}/filme1/42002-obsession-du-sollst-mich-lieben-streaming-stream.html",
-            title = "Obsession - Du sollst mich lieben",
-            coverUrl = "$BASE_URL/uploads/thumb/300x450-0-80/2026-07/1782883603-406978104.jpg",
-            genreOrSubtitle = "HD Stream • Deutsch"
+            slug = "$PREFIX/filme1/1339713-obsession-du-sollst-mich-lieben-stream",
+            title = "Obsession – Du sollst mich lieben",
+            coverUrl = "https://img.hd-filme.stream/t/p/w342/1bAhSRf3BVOCI9zNzTLrsJA1LAq.jpg",
+            genreOrSubtitle = "2026 • Deutsch"
         )
         val featuredBatman = AnimeCard(
-            slug = "${PREFIX}/filme1/39122-batman-stream.html",
+            slug = "$PREFIX/serie/2098-batman-2098-stream",
             title = "Batman",
-            coverUrl = "$BASE_URL/uploads/thumb/300x450-0-80/2025-07/1751481353-536120953.jpg",
-            genreOrSubtitle = "Serie • HD Stream • Deutsch"
+            coverUrl = "https://img.hd-filme.stream/t/p/w342/rgSoX2lnA85EzMtKlK87BSSbZiM.jpg",
+            genreOrSubtitle = "Serie • Deutsch"
         )
 
-        val newMovies = runCatching { fetchCategory("/filme1/") }.getOrDefault(emptyList())
-        val cinemaMovies = runCatching { fetchCategory("/kinofilme/") }.getOrDefault(emptyList())
-        val seriesList = runCatching { fetchCategory("/serien/") }.getOrDefault(emptyList())
-        val actionMovies = runCatching { fetchCategory("/action/") }.getOrDefault(emptyList())
+        val (newMovies, cinemaMovies, seriesList, actionMovies) =
+            listOf("/filme1", "/kinofilme", "/serien", "/genre/action")
+                .map { path -> async { catchingUnlessCancelled { fetchCategory(path) } } }
+                .awaitAll()
+                .orThrowIfNothingLoaded()
 
-        val combinedNew = buildList {
-            add(featuredObsession)
-            add(featuredBatman)
-            addAll(newMovies.filterNot { it.slug == featuredObsession.slug || it.slug == featuredBatman.slug })
-        }
-
-        if (combinedNew.isNotEmpty()) {
-            sections.add(CatalogSection("hdf_new", "🎬 Neu auf HD-Filme.one", combinedNew))
-        }
-        if (cinemaMovies.isNotEmpty()) {
-            sections.add(CatalogSection("hdf_cinema", "🍿 Aktuelle Kinofilme", cinemaMovies))
-        }
-        if (seriesList.isNotEmpty()) {
-            sections.add(CatalogSection("hdf_series", "📺 Serien-Highlights", seriesList))
-        }
-        if (actionMovies.isNotEmpty()) {
-            sections.add(CatalogSection("hdf_action", "💥 Action & Blockbuster", actionMovies))
-        }
-
-        sections
+        val featured = listOf(featuredObsession, featuredBatman)
+        listOf(
+            CatalogSection("hdf_new", "🎬 Neu auf HD-Filme", featured + newMovies.filterNot { new -> featured.any { it.slug == new.slug } }),
+            CatalogSection("hdf_cinema", "🍿 Aktuelle Kinofilme", cinemaMovies),
+            CatalogSection("hdf_series", "📺 Serien-Highlights", seriesList),
+            CatalogSection("hdf_action", "💥 Action & Blockbuster", actionMovies)
+        ).filter { it.items.isNotEmpty() }
     }
 
     suspend fun fetchCategory(categoryPath: String, page: Int = 1): List<AnimeCard> = withContext(Dispatchers.IO) {
-        val path = if (page > 1) {
-            val base = categoryPath.trimEnd('/')
-            "$base/page/$page/"
-        } else {
-            categoryPath
-        }
-        val fullUrl = if (path.startsWith("http")) path else "$BASE_URL$path"
-        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/")
-        val doc = Jsoup.parse(html, BASE_URL)
-        parseMovieCards(doc)
+        val url = (if (categoryPath.startsWith("http")) categoryPath else "$BASE_URL$categoryPath").toHttpUrl().newBuilder()
+            .apply { if (page > 1) setQueryParameter("page", page.toString()) }
+            .build()
+        // Hinter der letzten Seite kommt eine Seite ohne Titel; auf Seite 1 ist auch 404 ein Fehler
+        if (page > 1) emptyOn404 { loadCards(url.toString()) } else loadCards(url.toString())
     }
 
+    /** Filme zu einem Titel; Serien, die die Seite mitliefert, bleiben weg. */
     suspend fun searchMovies(query: String): List<AnimeCard> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.length < 2) return@withContext emptyList()
-
-        val form = FormBody.Builder()
-            .add("do", "search")
-            .add("subaction", "search")
-            .add("story", trimmed)
-            .build()
-
-        val req = Request.Builder()
-            .url("$BASE_URL/index.php?do=search")
-            .post(form)
-            .header("Referer", "$BASE_URL/")
-            .build()
-
-        val html = HttpClient.okHttp.newCall(req).execute().use { it.body?.string().orEmpty() }
-        val doc = Jsoup.parse(html, BASE_URL)
-        parseMovieCards(doc)
+        val url = "$BASE_URL/suche".toHttpUrl().newBuilder().addQueryParameter("q", trimmed).build()
+        emptyOn404 { loadCards(url.toString()) }.filter { it.slug.startsWith("$PREFIX$MOVIE_PATH") }
     }
 
-    private fun parseMovieCards(doc: Document): List<AnimeCard> {
-        val cards = mutableListOf<AnimeCard>()
-        val seen = HashSet<String>()
+    private fun loadCards(url: String): List<AnimeCard> {
+        val (_, html) = HttpClient.getHtml(url, "$BASE_URL/", requireSuccess = true)
+        return parseCards(Jsoup.parse(html, BASE_URL))
+    }
 
-        val imgs = doc.select("img[data-src*=\"/uploads/thumb/\"], img.default-poster")
-        for (img in imgs) {
-            val a = img.parents().firstOrNull { it.tagName() == "a" && it.attr("href").contains(".html") }
-                ?: img.parent()?.parent()?.selectFirst("a[href*=\".html\"]")
-                ?: continue
-
-            val href = a.attr("href").trim()
-            if (href.isBlank() || (!href.contains("/filme") && !href.contains("/serien"))) continue
-
-            val relPath = href.removePrefix(BASE_URL)
-            val slug = "$PREFIX$relPath"
-            if (!seen.add(slug)) continue
-
-            val rawImg = img.attr("data-src").ifBlank { img.attr("src") }
-            if (rawImg.contains("default-poster.svg")) continue
-            val coverUrl = normalizeCover(rawImg)
-
-            val rawTitle = a.attr("title").ifBlank {
-                img.attr("alt")
-                    .removeSuffix("poster")
-                    .removeSuffix("hdfilme stream online")
-                    .removeSuffix("hdfilme")
-            }.trim()
-
-            if (rawTitle.isBlank()) continue
-
-            cards.add(
-                AnimeCard(
-                    slug = slug,
-                    title = rawTitle,
-                    coverUrl = coverUrl,
-                    genreOrSubtitle = "HD-Filme.one • Deutsch"
-                )
+    internal fun parseCards(doc: Document): List<AnimeCard> =
+        doc.select("a[href*=\"$MOVIE_PATH\"], a[href*=\"$SERIES_PATH\"]").mapNotNull { a ->
+            // Links ohne Namen gehören nicht zu einer Karte (z. B. der Pfad oben auf der Titelseite)
+            val title = a.attr("title").trim().ifBlank { a.selectFirst(".cv-t")?.text()?.trim().orEmpty() }
+            if (title.isBlank()) return@mapNotNull null
+            val img = a.selectFirst("img")
+            AnimeCard(
+                slug = PREFIX + HdFilmeRef.relativePath(a.attr("href").substringBefore("?")),
+                title = title,
+                coverUrl = normalizeCover(img?.attr("data-src").orEmpty().ifBlank { img?.attr("src").orEmpty() }),
+                // Bei Filmen steht hier das Jahr, bei Serien "Serie"
+                genreOrSubtitle = listOf(a.selectFirst(".cv-m")?.text()?.trim().orEmpty(), "Deutsch")
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • ")
             )
+        }.distinctBy { it.slug }
+
+    /** Was auf der Seite eines Films oder einer Serie steht. */
+    internal class TitlePage(
+        val title: String,
+        val description: String,
+        val coverUrl: String,
+        val backdropUrl: String,
+        val year: String,
+        val genres: List<String>,
+        /** Player des Films bei DeVideoSRC; null bei Serien und solange es den Film noch nicht gibt. */
+        val movieEmbed: String?,
+        /** IMDb-Nummer einer Serie, unter der DeVideoSRC die Folgen führt. */
+        val seriesImdb: String?
+    )
+
+    internal fun parseTitlePage(html: String): TitlePage {
+        val doc = Jsoup.parse(html, BASE_URL)
+        // Angaben für Suchmaschinen: Name, Beschreibung und Cover ohne Drumherum
+        val info = doc.select("script[type=\"application/ld+json\"]").firstNotNullOfOrNull { script ->
+            runCatching { JsonParser.parseString(script.data()).asJsonObject }.getOrNull()
+                ?.takeIf { it.text("@type") in setOf("Movie", "TVSeries") }
         }
-        return cards
+        val cover = normalizeCover(info?.text("image").orEmpty())
+        // Der Player steckt in den Daten für das Skript der Seite, dort mit Backslash vor jedem Anführungszeichen
+        val movieEmbed = Regex("""https://devideosrc\.co/[a-z/]*movie/\w+""").find(html)?.value
+        val imdb = Regex("""\bimdb\\*"\s*:\s*\\*"(tt\d+)""").find(html)?.groupValues?.get(1)
+        return TitlePage(
+            title = info?.text("name").orEmpty().ifBlank { doc.selectFirst("h1")?.text()?.trim().orEmpty() },
+            description = info?.text("description").orEmpty().ifBlank { doc.selectFirst("p.dsyn")?.text()?.trim().orEmpty() },
+            coverUrl = cover,
+            backdropUrl = normalizeCover(doc.selectFirst("meta[property=\"og:image\"]")?.attr("content").orEmpty()).ifBlank { cover },
+            // "Interstellar (2014) Kostenlos Stream Online | HDfilme"
+            year = Regex("""\((\d{4})\)""").findAll(doc.title()).lastOrNull()?.groupValues?.get(1).orEmpty(),
+            genres = doc.select(".dmeta a[href*=\"/genre/\"]").map { it.text().trim() }.filter { it.isNotBlank() }.distinct().take(5),
+            movieEmbed = movieEmbed,
+            seriesImdb = imdb.takeIf { info?.text("@type") == "TVSeries" }
+        )
     }
+
+    private fun JsonObject.text(key: String): String? =
+        get(key)?.takeIf { it.isJsonPrimitive }?.asString?.trim()
 
     suspend fun fetchDetail(
         slugOrPath: String,
@@ -193,218 +184,116 @@ object HdFilmeScraper {
 
         val fullUrl = "$BASE_URL$relPath"
         val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/", requireSuccess = true)
-        val doc = Jsoup.parse(html, BASE_URL)
+        val page = parseTitlePage(html)
+        val title = page.title.ifBlank { relPath.substringAfterLast("/").substringBefore(".html") }
 
-        val title = doc.selectFirst("h1")?.text()?.trim()
-            ?: relPath.substringAfterLast("/").substringBefore(".html")
-
-        val coverImg = doc.select("img[data-src*=\"/uploads/thumb/300x450\"]").firstOrNull()
-        val backdropImg = doc.select("img[data-src*=\"/uploads/thumb/1280x720\"]").firstOrNull()
-
-        val coverUrl = normalizeCover(coverImg?.attr("data-src").orEmpty())
-        val backdropUrl = normalizeCover(backdropImg?.attr("data-src").orEmpty()).ifBlank { coverUrl }
-
-        val desc = doc.select("p").firstOrNull { it.text().length > 80 }?.text()?.trim()
-            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
-            .orEmpty()
-
-        val genres = doc.select("a[href^=\"https://hd-filme.one/\"][title]")
-            .map { it.text().trim() }
-            .filter { it.length in 3..18 && it !in listOf("Home", "Alle Filme", "Serien", "Filme im Kino", "Jahres") }
-            .distinct()
-            .take(5)
-
-        // Prüfen, ob es ein Film (#hd-player-frame) oder eine Serie (#serial_iframe) ist
-        val movieFrameSrc = doc.selectFirst("#hd-player-frame")?.attr("data-src").orEmpty()
-        val seriesImdbMatch = Regex("""var\s+imdb\s*=\s*['"](tt\d+)['"]""").find(html)
-        val fallbackEmbedMatch = Regex("""var\s+FALLBACK\s*=\s*['"](https?://[^'"]+)['"]""").find(html)
-        // <title>Interstellar (2014) Kostenlos Stream Online | HDfilme</title>
-        val releaseYear = Regex("""\((\d{4})\)""").find(doc.title())?.groupValues?.getOrNull(1).orEmpty()
-
-        val detail = if (movieFrameSrc.isNotBlank()) {
-            // --- FILM ---
-            val epKey = "hdfilme_movie:$movieFrameSrc"
-            val singleEpisode = EpisodeItem(
-                number = 1,
-                seasonLabel = "Film",
-                path = epKey,
-                titleDe = "$title (Kompletter Film)",
-                titleEn = "HD Stream",
-                languages = listOf(LanguageOption.GER_DUB)
-            )
-            AnimeDetail(
-                slug = "$PREFIX$relPath",
-                title = title,
-                description = desc,
-                coverUrl = coverUrl,
-                backdropUrl = backdropUrl,
-                years = releaseYear,
-                ageRating = "HD",
-                rating = "",
-                genres = genres,
-                seasons = emptyList(),
-                currentSeasonPath = relPath,
-                episodes = listOf(singleEpisode)
-            )
-        } else if (seriesImdbMatch != null) {
-            // --- SERIE via DeVideoSRC ---
-            val imdbId = seriesImdbMatch.groupValues[1]
-            val fallbackEmbed = fallbackEmbedMatch?.groupValues?.getOrNull(1)
-            parseSeriesFromDeVideoSrc(
-                slug = "$PREFIX$relPath",
-                title = title,
-                desc = desc,
-                coverUrl = coverUrl,
-                backdropUrl = backdropUrl,
-                genres = genres,
-                imdbId = imdbId,
-                fallbackEmbed = fallbackEmbed,
-                selectedSeasonStr = seasonPathOverride
-            )
+        val detail = if (page.seriesImdb != null) {
+            loadSeries("$PREFIX$relPath", title, page, page.seriesImdb, seasonPathOverride)
         } else {
-            // Allgemeiner Fallback, falls direkt ein Embed im HTML liegt
-            val anyEmbed = fallbackEmbedMatch?.groupValues?.getOrNull(1).orEmpty()
-            val epKey = "hdfilme_direct:$anyEmbed"
             AnimeDetail(
                 slug = "$PREFIX$relPath",
                 title = title,
-                description = desc,
-                coverUrl = coverUrl,
-                backdropUrl = backdropUrl,
-                years = "",
+                description = page.description,
+                coverUrl = page.coverUrl,
+                backdropUrl = page.backdropUrl,
+                years = page.year,
                 ageRating = "HD",
                 rating = "",
-                genres = genres,
+                genres = page.genres,
                 seasons = emptyList(),
                 currentSeasonPath = relPath,
                 episodes = listOf(
                     EpisodeItem(
                         number = 1,
                         seasonLabel = "Film",
-                        path = epKey,
-                        titleDe = title,
-                        titleEn = "",
+                        path = page.movieEmbed?.let { "hdfilme_movie:$it" } ?: "hdfilme_direct:",
+                        titleDe = "$title (Kompletter Film)",
+                        titleEn = "HD Stream",
                         languages = listOf(LanguageOption.GER_DUB)
                     )
                 )
             )
         }
 
-        // Ohne abspielbare Folge war es keine Titelseite (z. B. Schutzseite): nicht festhalten
-        if (detail.episodes.any { it.path != "hdfilme_direct:" }) detailCache[cacheKey] = detail
+        // Ohne abspielbare Folge war es keine Titelseite (z. B. Schutzseite) oder der Titel ist noch nicht da: nicht festhalten
+        if (detail.hasPlayableEpisodes) detailCache[cacheKey] = detail
         detail
     }
 
-    private fun parseSeriesFromDeVideoSrc(
-        slug: String,
-        title: String,
-        desc: String,
-        coverUrl: String,
-        backdropUrl: String,
-        genres: List<String>,
-        imdbId: String,
-        fallbackEmbed: String?,
-        selectedSeasonStr: String?
-    ): AnimeDetail {
+    /** Staffeln und Folgen einer Serie; die führt DeVideoSRC. */
+    private fun loadSeries(slug: String, title: String, page: TitlePage, imdbId: String, selectedSeason: String?): AnimeDetail {
         val serialUrl = "$DEVIDEOSRC_BASE/serial/$imdbId"
         val (_, serialHtml) = HttpClient.getHtml(serialUrl, "$BASE_URL/", requireSuccess = true)
         val serialDoc = Jsoup.parse(serialHtml, DEVIDEOSRC_BASE)
 
-        // Token für /api/embed-links extrahieren und alle Episoden-Hoster vorab laden
-        val tokenMatch = Regex("""token:\s*["']([^"']+)["']""").find(serialHtml)
-        if (tokenMatch != null) {
-            val token = tokenMatch.groupValues[1]
-            runCatching {
-                val payload = JsonObject().apply {
-                    addProperty("type", "tv")
-                    addProperty("id", imdbId)
-                    addProperty("token", token)
-                }.toString()
-                val req = Request.Builder()
-                    .url("$DEVIDEOSRC_BASE/api/embed-links")
-                    .post(payload.toRequestBody("application/json".toMediaType()))
-                    .header("Referer", serialUrl)
-                    .build()
-                val jsonStr = HttpClient.okHttp.newCall(req).execute().use { it.body?.string().orEmpty() }
-                val root = JsonParser.parseString(jsonStr).asJsonObject
-                if (root.get("ok")?.asBoolean == true && root.has("tv")) {
-                    val tvObj = root.getAsJsonObject("tv")
-                    val seasonsArr = tvObj.getAsJsonArray("seasons")
-                    seasonsArr?.forEach { sEl ->
-                        val sObj = sEl.asJsonObject
-                        val sNum = sObj.get("season_number")?.asInt ?: 1
-                        sObj.getAsJsonArray("episodes")?.forEach { eEl ->
-                            val eObj = eEl.asJsonObject
-                            val eNum = eObj.get("episode_number")?.asInt ?: 1
-                            val hosters = parseSourcesArray(eObj.getAsJsonArray("sources"))
-                            if (hosters.isNotEmpty()) {
-                                episodeSourcesCache["hdfilme_tv:$imdbId:$sNum:$eNum"] = hosters
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Alle Episoden-Hoster vorab laden; klappt das nicht, fragt jede Folge beim Abspielen selbst nach
+        runCatching { loadSeriesSources(imdbId, serialUrl, serialHtml) }
 
         val seasons = serialDoc.select("._stab[data-season]").map { tab ->
-            val sNum = tab.attr("data-season").trim()
-            SeasonLink(
-                label = sNum,
-                path = sNum,
-                isMovies = false
-            )
+            val number = tab.attr("data-season").trim()
+            SeasonLink(label = number, path = number, isMovies = false)
         }
-
-        val activeSeason = selectedSeasonStr?.takeIf { it.isNotBlank() }
-            ?: seasons.firstOrNull()?.label
-            ?: "1"
-
-        val episodes = mutableListOf<EpisodeItem>()
-        val grp = serialDoc.selectFirst("._grp[data-season=\"$activeSeason\"]")
-        grp?.select("._ep")?.forEach { epEl ->
-            val sNum = epEl.attr("data-season").ifBlank { activeSeason }
-            val eNum = epEl.attr("data-episode").toIntOrNull() ?: 1
-            val epTitle = epEl.selectFirst("._ept")?.text()?.trim().orEmpty()
-            val epDesc = epEl.selectFirst("._epd")?.text()?.trim().orEmpty()
-            val epKey = "hdfilme_tv:$imdbId:$sNum:$eNum"
-
-            if (!fallbackEmbed.isNullOrBlank() && !episodeSourcesCache.containsKey(epKey)) {
-                episodeSourcesCache[epKey] = listOf(
-                    HosterLink(
-                        hosterName = "Stream",
-                        langKey = LanguageOption.GER_DUB.langKey,
-                        language = LanguageOption.GER_DUB,
-                        redirectPath = fallbackEmbed
-                    )
-                )
-            }
-
-            episodes.add(
-                EpisodeItem(
-                    number = eNum,
-                    seasonLabel = sNum,
-                    path = epKey,
-                    titleDe = epTitle.ifBlank { "Folge $eNum" },
-                    titleEn = epDesc.take(90),
-                    languages = listOf(LanguageOption.GER_DUB)
-                )
-            )
-        }
+        val activeSeason = selectedSeason?.takeIf { it.isNotBlank() } ?: seasons.firstOrNull()?.label ?: "1"
 
         return AnimeDetail(
             slug = slug,
             title = title,
-            description = desc,
-            coverUrl = coverUrl,
-            backdropUrl = backdropUrl,
-            years = "",
+            description = page.description,
+            coverUrl = page.coverUrl,
+            backdropUrl = page.backdropUrl,
+            years = page.year,
             ageRating = "Serie • HD",
             rating = "",
-            genres = genres,
+            genres = page.genres,
             seasons = seasons,
             currentSeasonPath = activeSeason,
-            episodes = episodes
+            episodes = parseSeriesEpisodes(serialDoc, imdbId, activeSeason)
         )
+    }
+
+    /** Folgen einer Staffel, die es schon gibt: "no-link" tragen die, zu denen DeVideoSRC noch keinen Stream hat. */
+    internal fun parseSeriesEpisodes(serialDoc: Document, imdbId: String, season: String): List<EpisodeItem> =
+        serialDoc.select("._grp[data-season=\"$season\"] ._ep:not(.no-link)").map { ep ->
+            val number = ep.attr("data-episode").toIntOrNull() ?: 1
+            EpisodeItem(
+                number = number,
+                seasonLabel = season,
+                path = "hdfilme_tv:$imdbId:$season:$number",
+                titleDe = ep.selectFirst("._ept")?.text()?.trim().orEmpty().ifBlank { "Folge $number" },
+                titleEn = ep.selectFirst("._epd")?.text()?.trim().orEmpty().take(90),
+                languages = listOf(LanguageOption.GER_DUB)
+            )
+        }
+
+    /** Hoster aller Folgen einer Serie über /api/embed-links holen und merken; das Token dafür steht in der Serienseite. */
+    private fun loadSeriesSources(imdbId: String, serialUrl: String, serialHtml: String) {
+        val token = Regex("""token:\s*["']([^"']+)["']""").find(serialHtml)?.groupValues?.get(1) ?: return
+        val payload = JsonObject().apply {
+            addProperty("type", "tv")
+            addProperty("id", imdbId)
+            addProperty("token", token)
+        }.toString()
+        val req = Request.Builder()
+            .url("$DEVIDEOSRC_BASE/api/embed-links")
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .header("Referer", serialUrl)
+            .build()
+        val jsonStr = HttpClient.okHttp.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) throw HttpStatusException(res.code, req.url.toString())
+            res.body?.string().orEmpty()
+        }
+        val root = JsonParser.parseString(jsonStr).asJsonObject
+        if (root.get("ok")?.asBoolean != true || !root.has("tv")) return
+        root.getAsJsonObject("tv").getAsJsonArray("seasons")?.forEach { sEl ->
+            val sObj = sEl.asJsonObject
+            val sNum = sObj.get("season_number")?.asInt ?: 1
+            sObj.getAsJsonArray("episodes")?.forEach { eEl ->
+                val eObj = eEl.asJsonObject
+                val eNum = eObj.get("episode_number")?.asInt ?: 1
+                val hosters = parseSourcesArray(eObj.getAsJsonArray("sources"))
+                if (hosters.isNotEmpty()) episodeSourcesCache["hdfilme_tv:$imdbId:$sNum:$eNum"] = hosters
+            }
+        }
     }
 
     /**
@@ -426,46 +315,20 @@ object HdFilmeScraper {
             // Format: hdfilme_tv:<imdbId>:<season>:<episode>
             val parts = episodePath.removePrefix("hdfilme_tv:").split(":")
             val imdbId = parts.getOrNull(0).orEmpty()
-            if (imdbId.isNotBlank()) {
+            if (imdbId.isBlank()) return@withContext emptyList()
+            val loaded = catchingUnlessCancelled {
                 val serialUrl = "$DEVIDEOSRC_BASE/serial/$imdbId"
-                val (_, serialHtml) = HttpClient.getHtml(serialUrl, "$BASE_URL/")
-                val tokenMatch = Regex("""token:\s*["']([^"']+)["']""").find(serialHtml)
-                if (tokenMatch != null) {
-                    val payload = JsonObject().apply {
-                        addProperty("type", "tv")
-                        addProperty("id", imdbId)
-                        addProperty("token", tokenMatch.groupValues[1])
-                    }.toString()
-                    val req = Request.Builder()
-                        .url("$DEVIDEOSRC_BASE/api/embed-links")
-                        .post(payload.toRequestBody("application/json".toMediaType()))
-                        .header("Referer", serialUrl)
-                        .build()
-                    val jsonStr = HttpClient.okHttp.newCall(req).execute().use { it.body?.string().orEmpty() }
-                    val root = JsonParser.parseString(jsonStr).asJsonObject
-                    if (root.get("ok")?.asBoolean == true && root.has("tv")) {
-                        val tvObj = root.getAsJsonObject("tv")
-                        tvObj.getAsJsonArray("seasons")?.forEach { sEl ->
-                            val sObj = sEl.asJsonObject
-                            val sNum = sObj.get("season_number")?.asInt ?: 1
-                            sObj.getAsJsonArray("episodes")?.forEach { eEl ->
-                                val eObj = eEl.asJsonObject
-                                val eNum = eObj.get("episode_number")?.asInt ?: 1
-                                val hosters = parseSourcesArray(eObj.getAsJsonArray("sources"))
-                                if (hosters.isNotEmpty()) {
-                                    episodeSourcesCache["hdfilme_tv:$imdbId:$sNum:$eNum"] = hosters
-                                }
-                            }
-                        }
-                    }
-                }
-                episodeSourcesCache[episodePath]?.let { if (it.isNotEmpty()) return@withContext it }
+                val (_, serialHtml) = HttpClient.getHtml(serialUrl, "$BASE_URL/", requireSuccess = true)
+                loadSeriesSources(imdbId, serialUrl, serialHtml)
             }
+            episodeSourcesCache[episodePath]?.let { if (it.isNotEmpty()) return@withContext it }
+            loaded.getOrThrow()
+            return@withContext emptyList()
         }
 
         if (episodePath.startsWith("hdfilme_movie:")) {
             val embedUrl = episodePath.removePrefix("hdfilme_movie:")
-            val (_, embedHtml) = HttpClient.getHtml(embedUrl, "$BASE_URL/")
+            val (_, embedHtml) = HttpClient.getHtml(embedUrl, "$BASE_URL/", requireSuccess = true)
             val doc = Jsoup.parse(embedHtml, DEVIDEOSRC_BASE)
             val shell = doc.selectFirst(".player-shell") ?: return@withContext emptyList()
 
@@ -485,7 +348,10 @@ object HdFilmeScraper {
                 .header("Accept", "application/json")
                 .build()
 
-            val jsonStr = HttpClient.okHttp.newCall(req).execute().use { it.body?.string().orEmpty() }
+            val jsonStr = HttpClient.okHttp.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) throw HttpStatusException(res.code, req.url.toString())
+                res.body?.string().orEmpty()
+            }
             val root = JsonParser.parseString(jsonStr).asJsonObject
             val hosters = parseSourcesArray(root.getAsJsonArray("sources"))
             if (hosters.isNotEmpty()) {

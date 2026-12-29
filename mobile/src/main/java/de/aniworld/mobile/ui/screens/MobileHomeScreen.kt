@@ -93,6 +93,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -125,6 +126,8 @@ import de.aniworld.tv.data.remote.HdFilmeScraper
 import de.aniworld.tv.data.remote.SerienStreamScraper
 import de.aniworld.tv.data.remote.TitlePreview
 import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
+import de.aniworld.tv.data.remote.orThrowIfNothingLoaded
 import de.aniworld.tv.data.update.AppRelease
 import de.aniworld.tv.data.update.UpdateCheckResult
 import de.aniworld.tv.data.update.UpdateManager
@@ -468,7 +471,7 @@ fun MobileHomeScreen(
                     catalog = state.movies,
                     categories = FilmpalastScraper.CATEGORIES,
                     searchLabel = "🔍 Filme suchen",
-                    emptyText = "Keine Filme gefunden. Filmpalast ist gerade nicht erreichbar.",
+                    emptyText = "Keine Filme gefunden.",
                     watchlist = watchlist,
                     onOpenAnime = onOpenAnime,
                     onShowTitle = { sheetTitle = it },
@@ -1048,6 +1051,7 @@ private fun MobileCatalogTab(
     }
 
     var isLoading by remember { mutableStateOf(needsLoad(selectedCat)) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreFailed by remember { mutableStateOf(false) }
@@ -1060,9 +1064,13 @@ private fun MobileCatalogTab(
         }
         isLoading = true
         if (cat == "OVERVIEW") {
-            catalog.overviewSections = catchingUnlessCancelled { loadOverview() }.getOrDefault(emptyList())
+            val loaded = catchingUnlessCancelled { loadOverview() }
+            loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+            catalog.overviewSections = loaded.getOrDefault(emptyList())
         } else {
-            val firstPage = catchingUnlessCancelled { loadCategory(cat, 1) }.getOrDefault(emptyList())
+            val loaded = catchingUnlessCancelled { loadCategory(cat, 1) }
+            loadError = loaded.exceptionOrNull()?.let(::loadErrorMessage)
+            val firstPage = loaded.getOrDefault(emptyList())
             catalog.categoryItems = firstPage.distinctBy { it.cleanSlug }
             catalog.loadedCat = cat
             catalog.page = 1
@@ -1130,7 +1138,7 @@ private fun MobileCatalogTab(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(text = emptyText, color = TextSecondary, fontSize = 14.sp)
+                    Text(text = loadError ?: emptyText, color = TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center)
                     Spacer(modifier = Modifier.height(12.dp))
                     Button(
                         onClick = { reloadKey++ },
@@ -1254,6 +1262,9 @@ private fun MobileSearchTab(
     val results = state.searchResults
     val focusManager = LocalFocusManager.current
     var isSearching by remember { mutableStateOf(false) }
+    // Ausfall statt "keine Treffer": Dann ist nicht sicher, dass es den Titel nicht gibt
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var searchRetry by remember { mutableStateOf(0) }
     val watchlistSlugs = remember(watchlist) { watchlist.map { it.cleanSlug }.toSet() }
     val stoAnimeSlugs by StoAnimeFilter.slugs.collectAsState()
 
@@ -1292,8 +1303,9 @@ private fun MobileSearchTab(
         }.filter { it.coverUrl.isNotBlank() }.distinctBy { it.cleanSlug }
     }
 
-    LaunchedEffect(query, searchScope) {
+    LaunchedEffect(query, searchScope, searchRetry) {
         val trimmed = query.trim()
+        searchError = null
         if (trimmed.length < 2) {
             state.searchResults = emptyList()
             state.searchResultsKey = null
@@ -1311,34 +1323,40 @@ private fun MobileSearchTab(
 
         // Seiten können nur "Titel enthält" – darum mit Teilbegriffen abfragen und danach selbst
         // nach Wortanfängen filtern (TitleSearch): "sp" → "Marvel's Spider-Man", "spiderman" → "Spider-Man"
-        suspend fun animes() = catchingUnlessCancelled { AniWorldScraper.searchCatalog(trimmed) }.getOrDefault(emptyList())
+        suspend fun animes() = AniWorldScraper.searchCatalog(trimmed)
         suspend fun movies(): List<AnimeCard> = coroutineScope {
             val found = TitleSearch.siteQueries(trimmed)
-                .map { q -> async { catchingUnlessCancelled { FilmpalastScraper.searchMovies(q) }.getOrDefault(emptyList()) } }
+                .map { q -> async { catchingUnlessCancelled { FilmpalastScraper.searchMovies(q) } } }
                 .awaitAll()
+                .orThrowIfNothingLoaded()
                 .flatten()
                 .filterNot { it.title.contains("*ENGLISH*", ignoreCase = true) || SingleEpisodeTitle.containsMatchIn(it.title) }
             TitleSearch.filterAndRank(found, trimmed)
         }
-        suspend fun series() = catchingUnlessCancelled { SerienStreamScraper.searchSeries(trimmed) }.getOrDefault(emptyList())
-            .withoutStoAnime(stoAnimeSlugs)
+        suspend fun series() = SerienStreamScraper.searchSeries(trimmed).withoutStoAnime(stoAnimeSlugs)
 
-        val combined = coroutineScope {
-            when (searchScope) {
-                SearchScope.ANIMES -> animes()
-                SearchScope.SERIES -> series()
-                SearchScope.MOVIES -> movies()
-                SearchScope.ALL -> {
-                    val a = async { animes() }
-                    val sr = async { series() }
-                    val m = async { movies() }
-                    TitleSearch.filterAndRank(m.await() + sr.await() + a.await(), trimmed)
+        val found = catchingUnlessCancelled {
+            coroutineScope {
+                when (searchScope) {
+                    SearchScope.ANIMES -> animes()
+                    SearchScope.SERIES -> series()
+                    SearchScope.MOVIES -> movies()
+                    SearchScope.ALL -> {
+                        val a = async { catchingUnlessCancelled { animes() } }
+                        val sr = async { catchingUnlessCancelled { series() } }
+                        val m = async { catchingUnlessCancelled { movies() } }
+                        val bySource = listOf(m.await(), sr.await(), a.await()).orThrowIfNothingLoaded()
+                        TitleSearch.filterAndRank(bySource.flatten(), trimmed)
+                    }
                 }
             }
         }
+        searchError = found.exceptionOrNull()?.let(::loadErrorMessage)
+        val combined = found.getOrDefault(emptyList())
         // Doppelte Treffer (z. B. aus mehreren Quellen) würden die Schlüssel im Ergebnisraster sprengen
         state.searchResults = combined.distinctBy { it.cleanSlug }.take(60)
-        state.searchResultsKey = resultsKey
+        // Nach einem Ausfall beim nächsten Öffnen neu suchen
+        state.searchResultsKey = resultsKey.takeIf { found.isSuccess }
         isSearching = false
 
         // S.to-Treffer haben keine Cover (sie kommen aus der A–Z-Liste): für die ersten nachladen
@@ -1437,6 +1455,19 @@ private fun MobileSearchTab(
         when {
             isSearching -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AccentCyan)
+            }
+
+            trimmedQuery.length >= 2 && searchError != null -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(text = searchError.orEmpty(), color = TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { searchRetry++ },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
+                    ) {
+                        Text("Erneut versuchen", color = Color(0xFF060911), fontWeight = FontWeight.Bold)
+                    }
+                }
             }
 
             trimmedQuery.length >= 2 && results.isEmpty() -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

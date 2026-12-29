@@ -64,6 +64,49 @@ class FavoriteChannelsTest {
         assertEquals(setOf(channel), LocalStorage.favoriteChannelsFlow.value)
     }
 
+    @Test
+    fun nichtLesbareFavoritenWerdenNichtUeberschrieben() {
+        val store = MemoryStore()
+        start(store, TestCodec)
+        LocalStorage.toggleFavoriteChannel(channel)
+
+        // Keystore fällt aus: Die Liste sieht leer aus, ein neuer Favorit darf die alte nicht löschen
+        val broken = BrokenCodec()
+        start(store, broken)
+        assertEquals(emptySet(), LocalStorage.favoriteChannelsFlow.value)
+        assertTrue(LocalStorage.toggleFavoriteChannel(other))
+        assertEquals(setOf(other), LocalStorage.favoriteChannelsFlow.value)
+
+        start(store, TestCodec)
+        assertEquals(setOf(channel, other), LocalStorage.favoriteChannelsFlow.value)
+
+        // Entfernen gilt auch für Sender aus der aufgehobenen Liste
+        assertFalse(LocalStorage.toggleFavoriteChannel(channel))
+        start(store, TestCodec)
+        assertEquals(setOf(other), LocalStorage.favoriteChannelsFlow.value)
+    }
+
+    @Test
+    fun umschaltenLiestNachEinemAusfallErneut() {
+        val store = MemoryStore()
+        start(store, TestCodec)
+        LocalStorage.toggleFavoriteChannel(channel)
+
+        val broken = BrokenCodec()
+        start(store, broken)
+        broken.works = true
+        assertTrue(LocalStorage.toggleFavoriteChannel(other))
+        assertEquals(setOf(channel, other), LocalStorage.favoriteChannelsFlow.value)
+        start(store, TestCodec)
+        assertEquals(setOf(channel, other), LocalStorage.favoriteChannelsFlow.value)
+    }
+
+    /** Kann verschlüsseln, aber (noch) nicht entschlüsseln. */
+    private class BrokenCodec(var works: Boolean = false) : SecretCodec {
+        override fun encrypt(plain: String): String = TestCodec.encrypt(plain)
+        override fun decrypt(stored: String): String? = if (works) TestCodec.decrypt(stored) else null
+    }
+
     private object TestCodec : SecretCodec {
         override fun encrypt(plain: String): String = Base64.getEncoder().encodeToString(plain.reversed().toByteArray())
         override fun decrypt(stored: String): String = String(Base64.getDecoder().decode(stored)).reversed()

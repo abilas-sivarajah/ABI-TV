@@ -31,13 +31,40 @@ class CastServerSyncTest {
         override val deviceName = "PC (Test)"
         override val deviceModel = "Linux PC"
         override val castStatus: StateFlow<CastStatus> = MutableStateFlow(CastStatus())
-        override fun handlePlayCommand(cmd: PlayCommand) = Unit
-        override fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>) = Unit
+        /** Kann das Gerät den Player gerade zeigen? */
+        var isVisible = true
+        override fun handlePlayCommand(cmd: PlayCommand) = isVisible
+        override fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>) = isVisible
         override fun handleControlCommand(action: String, arg: Long) = false
     }
 
     @AfterTest
-    fun stopServer() = CastServer.stop()
+    fun stopServer() {
+        CastServer.stop()
+        FakeHost.isVisible = true
+    }
+
+    @Test
+    fun meldetWennDerTitelNichtGezeigtWerdenKann() {
+        LocalStorage.init(MemoryStore())
+        CastPairing.init(MemoryStore())
+        CastServer.start(freePort(), freePort(), FakeHost)
+        val base = "http://127.0.0.1:${CastServer.boundHttpPort}"
+        post("$base/pair/start", """{"clientName":"Test-Handy"}""", token = null)
+        val code = (CastPairing.notice.value as PairingNotice.ShowCode).code
+        val paired = post("$base/pair", """{"code":"$code","clientName":"Test-Handy"}""", token = null)
+        val token = JsonParser.parseString(paired.second).asJsonObject.get("token").asString
+
+        val title = """{"animeSlug":"dune","animeTitle":"Dune","episodePath":"/anime/dune/staffel-1/episode-1"}"""
+        val live = """{"type":"live","channelName":"Sender","streamUrl":"http://example.org/live.m3u8"}"""
+        assertEquals(200, post("$base/play", title, token).first)
+        assertEquals(200, post("$base/play", live, token).first)
+
+        // ABI TV im Hintergrund: Das Handy darf nicht "wird abgespielt" anzeigen
+        FakeHost.isVisible = false
+        assertEquals(503, post("$base/play", title, token).first)
+        assertEquals(503, post("$base/play", live, token).first)
+    }
 
     @Test
     fun handyGleichtMitGekoppeltemPcAb() {

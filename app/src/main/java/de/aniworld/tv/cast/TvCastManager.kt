@@ -1,8 +1,12 @@
 package de.aniworld.tv.cast
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import de.aniworld.tv.AniWorldApp
 import de.aniworld.tv.data.model.EpisodeItem
@@ -16,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 object TvCastManager : CastHost {
 
@@ -46,6 +51,31 @@ object TvCastManager : CastHost {
                 else -> "ABI TV"
             }
         }
+
+    /** Wie viele Bildschirme der App gerade zu sehen sind. */
+    private val visibleActivities = AtomicInteger(0)
+
+    /** Beim App-Start aufrufen, bevor der erste Bildschirm kommt. */
+    fun watchVisibility(app: Application) {
+        app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityStarted(activity: Activity) { visibleActivities.incrementAndGet() }
+            override fun onActivityStopped(activity: Activity) { visibleActivities.decrementAndGet() }
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
+    }
+
+    /**
+     * Ab Android 10 darf eine App im Hintergrund keinen Bildschirm öffnen: Android verwirft den Start wortlos.
+     * Dann soll das Handy "nicht gestartet" melden statt "Wird abgespielt".
+     */
+    private fun canShowPlayer(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            visibleActivities.get() > 0 ||
+            Settings.canDrawOverlays(AniWorldApp.instance)
 
     fun start(context: Context) {
         scope.launch {
@@ -97,7 +127,11 @@ object TvCastManager : CastHost {
     /**
      * Startet den Player auf dem Fernseher mit den vom Smartphone übergebenen Parametern.
      */
-    override fun handlePlayCommand(cmd: PlayCommand) {
+    override fun handlePlayCommand(cmd: PlayCommand): Boolean {
+        if (!canShowPlayer()) {
+            Log.w(TAG, "Play-Befehl abgelehnt: ABI TV ist nicht im Vordergrund")
+            return false
+        }
         scope.launch(Dispatchers.Main) {
             val directHandler = activePlayerPlayCommand
             if (directHandler != null) {
@@ -138,10 +172,15 @@ object TvCastManager : CastHost {
             AniWorldApp.instance.startActivity(intent)
             Log.i(TAG, "Play-Befehl per Intent gestartet: ${cmd.animeTitle} - ${cmd.titleDe}")
         }
+        return true
     }
 
     /** Startet einen Live-Sender vom Handy; ein laufender Player übernimmt ihn per onNewIntent. */
-    override fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>) {
+    override fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>): Boolean {
+        if (!canShowPlayer()) {
+            Log.w(TAG, "Live-Sender abgelehnt: ABI TV ist nicht im Vordergrund")
+            return false
+        }
         scope.launch(Dispatchers.Main) {
             val intent = PlayerActivity.liveIntent(
                 context = AniWorldApp.instance,
@@ -155,6 +194,7 @@ object TvCastManager : CastHost {
             AniWorldApp.instance.startActivity(intent)
             Log.i(TAG, "Live-Sender vom Handy gestartet: $channelName")
         }
+        return true
     }
 
     override fun handleControlCommand(action: String, arg: Long): Boolean {

@@ -317,10 +317,14 @@ class ChromiumStreamExtractor(private val installDir: File) : BrowserStreamExtra
                 requestUrl: String?,
                 callback: CefCallback?
             ): Boolean {
-                // Nur Hoster-Seiten dürfen abgelaufene Zertifikate haben (wie handler.proceed() auf Android).
-                // In den anderen Fenstern gibt der Nutzer Zugangsdaten ein (Letterboxd-Anmeldung):
-                // dort bricht Chromium die Verbindung ab.
+                // Nur Hoster-Seiten dürfen abgelaufene Zertifikate haben (wie auf Android). In den anderen Fenstern
+                // gibt der Nutzer Zugangsdaten ein (Letterboxd-Anmeldung): dort bricht Chromium die Verbindung ab.
+                // Alles andere (falscher Name, unbekannter Aussteller) heißt, dass jemand mitlesen könnte
                 if (browser == null || !sessions.containsKey(browser)) return false
+                if (certError != CefLoadHandler.ErrorCode.ERR_CERT_DATE_INVALID) {
+                    AppLog.w(TAG, "Zertifikat abgelehnt ($certError): ${requestUrl?.take(120)}")
+                    return false
+                }
                 callback?.Continue()
                 return true
             }

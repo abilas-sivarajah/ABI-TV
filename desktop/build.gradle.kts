@@ -38,6 +38,15 @@ dependencies {
     implementation("me.friwi:jcefmaven:152.0.6")
     // Damit das Handy den PC im WLAN findet (wie NSD auf dem Fernseher)
     implementation("org.jmdns:jmdns:3.6.4")
+
+    // ./gradlew :desktop:test
+    testImplementation(kotlin("test"))
+    testImplementation(platform("org.junit:junit-bom:5.13.4"))
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 // TMDB-Schlüssel (Bilder fürs Titelbild) – nie im Quellcode: lokal aus local.properties ("tmdb.apiKey=…"),

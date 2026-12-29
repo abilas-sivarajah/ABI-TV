@@ -6,12 +6,15 @@ import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.SeasonLink
 import de.aniworld.tv.data.model.WatchProgressEntry
 import de.aniworld.tv.data.model.episodeLabel
+import de.aniworld.tv.data.model.hasPlayableEpisodes
+import de.aniworld.tv.data.model.nextAfter
 import de.aniworld.tv.data.model.shownSeason
 import de.aniworld.tv.platform.KeyValueStore
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** "Weiterschauen" nach einer zu Ende geschauten Folge. */
@@ -135,6 +138,39 @@ class ContinueWatchingTest {
         // Seite ohne passenden Staffelpfad: nach den geladenen Folgen, sonst die erste richtige Staffel
         assertEquals("2", detail(2, 2).copy(currentSeasonPath = "/anime/x").shownSeason?.label)
         assertEquals("1", detail(1, 0).copy(currentSeasonPath = "/anime/x").shownSeason?.label)
+    }
+
+    @Test
+    fun zweistelligeStaffelnWerdenNichtVerwechselt() {
+        // HD-Filme: Der Pfad ist nur die Staffelnummer
+        val numbers = (1..12).map { SeasonLink("$it", "$it") }
+        val base = detail(1, 0).copy(seasons = numbers)
+        assertEquals("11", base.copy(currentSeasonPath = "11").shownSeason?.label)
+        assertEquals("1", base.copy(currentSeasonPath = "1").shownSeason?.label)
+        // Ganze Adressen passen weiterhin, auch mit Schrägstrich am Ende
+        assertEquals("2", detail(2, 2).copy(currentSeasonPath = "https://aniworld.to/anime/x/staffel-2/").shownSeason?.label)
+    }
+
+    @Test
+    fun nachDenFilmenKommtNichtStaffelEins() = runBlocking {
+        assertNull(seasons.nextAfter("Filme"))
+        assertEquals("2", seasons.nextAfter("1")?.label)
+        assertNull(seasons.nextAfter("2"))
+        assertNull(seasons.nextAfter("gibt es nicht"))
+
+        val film = entry(0, 1, 0.97f, label = "Filme")
+        val films = detail(0, 1).copy(currentSeasonPath = "/anime/x/filme")
+        val done = TitlePreview.continueEntry(film) { _, path -> if (path == null) detail(1, 3) else films }
+        assertTrue(done.completed)
+        assertEquals(path(0, 1), done.episodePath)
+    }
+
+    @Test
+    fun seitenOhneFolgenGeltenAlsNichtGeladen() {
+        assertTrue(detail(1, 1).hasPlayableEpisodes)
+        assertFalse(detail(1, 0).hasPlayableEpisodes)
+        val empty = detail(1, 0).copy(episodes = listOf(episode(1, 1).copy(path = "hdfilme_direct:")))
+        assertFalse(empty.hasPlayableEpisodes)
     }
 
     private class MemoryStore : KeyValueStore {

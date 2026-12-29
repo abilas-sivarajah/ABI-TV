@@ -111,13 +111,20 @@ class WebViewStreamExtractor(context: Context) : BrowserStreamExtractor {
                                     return super.shouldInterceptRequest(view, request)
                                 }
 
+                                // Manche Hoster lassen ihr Zertifikat ablaufen. Alles andere (falscher Name,
+                                // unbekannter Aussteller) heißt, dass jemand mitlesen könnte
                                 @SuppressLint("WebViewClientOnReceivedSslError")
                                 override fun onReceivedSslError(
                                     view: WebView?,
                                     handler: SslErrorHandler?,
                                     error: SslError?
                                 ) {
-                                    handler?.proceed()
+                                    if (error?.isOnlyOutdated() == true) {
+                                        handler?.proceed()
+                                    } else {
+                                        AppLog.w(TAG, "Zertifikat abgelehnt: $error")
+                                        handler?.cancel()
+                                    }
                                 }
                             }
                         }
@@ -146,6 +153,16 @@ class WebViewStreamExtractor(context: Context) : BrowserStreamExtractor {
             }
         }
 
+    private fun SslError.isOnlyOutdated(): Boolean =
+        (hasError(SslError.SSL_EXPIRED) || hasError(SslError.SSL_DATE_INVALID)) &&
+            !hasError(SslError.SSL_IDMISMATCH) &&
+            !hasError(SslError.SSL_UNTRUSTED) &&
+            !hasError(SslError.SSL_INVALID)
+
     private fun emptyResponse(): WebResourceResponse =
         WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+
+    private companion object {
+        const val TAG = "WebViewStreamExtractor"
+    }
 }

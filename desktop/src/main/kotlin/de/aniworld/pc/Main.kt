@@ -25,6 +25,7 @@ import de.aniworld.pc.platform.AppDirs
 import de.aniworld.pc.platform.ChromiumStreamExtractor
 import de.aniworld.pc.platform.JsonFileStore
 import de.aniworld.pc.platform.LetterboxdAccount
+import de.aniworld.pc.platform.SingleInstance
 import de.aniworld.tv.data.remote.StoAnimeFilter
 import de.aniworld.pc.platform.VlcSupport
 import de.aniworld.pc.platform.WindowChrome
@@ -55,12 +56,28 @@ import java.io.File
 import java.io.PrintStream
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import javax.swing.JOptionPane
 import javax.swing.SwingUtilities
 import kotlin.system.exitProcess
 
 private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 fun main() {
+    // Vor allem anderen: Schon das Log gehört der App, die bereits läuft
+    val singleInstance = SingleInstance(AppDirs.dataDir)
+    when (singleInstance.acquire()) {
+        SingleInstance.Result.ACQUIRED -> Unit
+        SingleInstance.Result.SHOWN_IN_RUNNING_APP -> return
+        SingleInstance.Result.BLOCKED -> {
+            JOptionPane.showMessageDialog(
+                null,
+                "ABI TV läuft bereits. Schließe das andere Fenster und starte die App dann neu.",
+                "ABI TV",
+                JOptionPane.INFORMATION_MESSAGE
+            )
+            exitProcess(0)
+        }
+    }
     setupLogging()
     AppLog.i("Main", "ABI TV ${AppDirs.appVersion} startet (${System.getProperty("os.name")}, Java ${System.getProperty("java.version")})")
 
@@ -131,6 +148,18 @@ fun main() {
                 window.contentPane.background = dark
                 window.rootPane.background = dark
                 WindowChrome.install(window)
+                // App noch einmal gestartet: dieses Fenster zeigen
+                singleInstance.listen {
+                    SwingUtilities.invokeLater {
+                        windowState.isMinimized = false
+                        window.isVisible = true
+                        // Windows lässt eine App im Hintergrund sonst nur in der Taskleiste blinken
+                        window.isAlwaysOnTop = true
+                        window.toFront()
+                        window.requestFocus()
+                        window.isAlwaysOnTop = false
+                    }
+                }
             }
             CompositionLocalProvider(LocalWindowState provides windowState, LocalComposeWindow provides window) {
                 AniWorldTvTheme {
@@ -152,6 +181,7 @@ fun main() {
             }
         }
     }
+    singleInstance.stopListening()
     // Aufräumen darf das Beenden nie blockieren: spätestens nach 5 s hart beenden (Daten vorher sichern)
     Thread {
         Thread.sleep(5_000)

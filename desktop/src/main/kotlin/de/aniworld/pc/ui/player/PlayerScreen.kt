@@ -137,6 +137,7 @@ import de.aniworld.pc.ui.theme.TextPrimary
 import de.aniworld.pc.ui.theme.TextSecondary
 import de.aniworld.tv.cast.CastPairing
 import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import java.awt.Cursor
 import java.awt.Point
@@ -195,6 +196,8 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
 
     // Neuer Auftrag (auch vom Handy, während der Player schon läuft)
     LaunchedEffect(request) {
+        // Folgen- und Sprachliste gehören zum vorigen Titel
+        sidePanel = null
         controller.handle(request)
         keepControlsAlive()
     }
@@ -294,7 +297,7 @@ fun PlayerScreen(request: PlayRequest, onClose: () -> Unit, startFullscreen: Boo
 
     // Leisten blenden sich (auch im Fenster) nach kurzer Zeit ohne Maus aus und liegen über dem Bild
     val showBars = controlsVisible || controller.isResolving || controller.isStarting ||
-        controller.errorMessage != null || sidePanel != null
+        controller.errorMessage != null || controller.notice != null || sidePanel != null
     // Mauszeiger im Vollbild mit den Leisten ausblenden
     LaunchedEffect(showBars) {
         controller.videoCanvas.cursor = if (showBars) Cursor.getDefaultCursor() else BLANK_CURSOR
@@ -750,6 +753,15 @@ private fun PlayerBottomBar(
             .background(Color.Black)
             .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
     ) {
+        controller.notice?.let { notice ->
+            Text(
+                text = notice,
+                color = TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 4.dp)
+            )
+        }
         // ---------- Fortschritt ----------
         if (!isLive) {
             var dragFraction by remember { mutableStateOf<Float?>(null) }
@@ -1006,8 +1018,14 @@ private fun EpisodesPanel(
     var viewEpisodes by remember { mutableStateOf(controller.seasonEpisodes) }
     var choosingSeason by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
     val listState = rememberLazyListState()
-    LaunchedEffect(Unit) {
+    // Aus "Weiterschauen" kommen Staffeln und Folgen erst dazu, wenn die Leiste schon offen sein kann
+    LaunchedEffect(controller.seasonEpisodes, controller.currentSeason) {
+        if (loading || (viewSeason != null && viewSeason != controller.currentSeason)) return@LaunchedEffect
+        viewSeason = controller.currentSeason
+        viewEpisodes = controller.seasonEpisodes
         val index = viewEpisodes.indexOfFirst { it.path == currentPath }
         if (index > 2) listState.scrollToItem(index - 2)
     }
@@ -1019,6 +1037,10 @@ private fun EpisodesPanel(
     }
 
     fun showSeason(season: SeasonLink) {
+        // Die vorher gewählte Staffel darf nicht später noch über diese geschrieben werden
+        loadJob?.cancel()
+        loading = false
+        loadFailed = false
         choosingSeason = false
         viewSeason = season
         if (season == controller.currentSeason) {
@@ -1029,9 +1051,10 @@ private fun EpisodesPanel(
             }
             return
         }
-        scope.launch {
-            loading = true
+        loading = true
+        loadJob = scope.launch {
             viewEpisodes = catchingUnlessCancelled { controller.fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+            loadFailed = viewEpisodes.isEmpty()
             loading = false
             listState.scrollToItem(0)
         }
@@ -1122,6 +1145,18 @@ private fun EpisodesPanel(
 
             loading -> Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AccentCyan)
+            }
+
+            loadFailed -> Column {
+                Text(
+                    text = "Diese Staffel lässt sich gerade nicht laden.",
+                    color = TextSecondary,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+                PanelRow(selected = false, onClick = { viewSeason?.let { showSeason(it) } }) {
+                    Text(text = "Erneut versuchen", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
             }
 
             else -> LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(6.dp)) {

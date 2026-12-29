@@ -6,6 +6,7 @@ import de.aniworld.tv.data.model.AnimeDetail
 import de.aniworld.tv.data.model.EpisodeItem
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.model.hasPlayableEpisodes
 import de.aniworld.tv.data.model.nextAfter
 import java.util.concurrent.ConcurrentHashMap
 
@@ -48,7 +49,7 @@ object TitlePreview {
                 KissAsianScraper.isKissAsianSlug(slug) -> KissAsianScraper.fetchDetail(slug, seasonPath)
                 else -> AniWorldScraper.fetchAnimeDetail(slug, seasonPath)
             }
-        }.getOrNull()?.also { detailCache[key] = it }
+        }.getOrNull()?.also { if (it.hasPlayableEpisodes) detailCache[key] = it }
     }
 
     /**

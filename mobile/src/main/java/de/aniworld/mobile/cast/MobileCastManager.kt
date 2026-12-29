@@ -32,6 +32,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -120,6 +121,14 @@ object MobileCastManager {
     private var statusPollJob: Job? = null
     private var searchJob: Job? = null
 
+    /** Von Hand getrennt: bis zum nächsten Verbinden nicht wieder von selbst verbinden. */
+    @Volatile
+    private var disconnectedByUser = false
+
+    /** Adresse, unter der die Statusabfrage zuletzt wirklich das verbundene Gerät erreicht hat. */
+    @Volatile
+    private var verifiedDeviceId: String? = null
+
     private val prefs: SharedPreferences
         get() = AniWorldApp.instance.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -178,7 +187,7 @@ object MobileCastManager {
             releaseMulticastLock()
 
             // Automatisch nur mit einem bereits gekoppelten TV verbinden, nie ungefragt eine Kopplung starten
-            if (autoConnect && _connectedDevice.value == null) {
+            if (autoConnect && !disconnectedByUser && _connectedDevice.value == null) {
                 _discoveredDevices.value.firstOrNull { isUsable(it) }?.let { finishConnect(it) }
             }
         }
@@ -325,6 +334,7 @@ object MobileCastManager {
     }
 
     fun disconnect() {
+        disconnectedByUser = true
         _connectedDevice.value = null
         _tvPlaybackStatus.value = null
         statusPollJob?.cancel()
@@ -350,7 +360,12 @@ object MobileCastManager {
             return@withContext false
         }
 
-        device = locate(device)
+        val located = locate(device)
+        if (located == null) {
+            toast(unreachableText(device))
+            return@withContext false
+        }
+        device = located
 
         if (device.protocol < PROTOCOL_LIVE_TV) {
             // Gespeicherte Version kann veraltet sein, falls der TV inzwischen aktualisiert wurde
@@ -384,7 +399,11 @@ object MobileCastManager {
                         true
                     }
                     res.code == 401 -> {
-                        onUnauthorized(device)
+                        if (!onUnauthorized(device)) toast(unreachableText(device))
+                        false
+                    }
+                    res.code == 503 -> {
+                        toast(notVisibleText(device), long = true)
                         false
                     }
                     else -> {
@@ -431,7 +450,12 @@ object MobileCastManager {
             return@withContext false
         }
         if (_connectedDevice.value?.id != device.id) finishConnect(device)
-        device = locate(device)
+        val located = locate(device)
+        if (located == null) {
+            toast(unreachableText(device))
+            return@withContext false
+        }
+        device = located
 
         try {
             val payload = JsonObject().apply {
@@ -460,7 +484,11 @@ object MobileCastManager {
                         true
                     }
                     res.code == 401 -> {
-                        onUnauthorized(device)
+                        if (!onUnauthorized(device)) toast(unreachableText(device))
+                        false
+                    }
+                    res.code == 503 -> {
+                        toast(notVisibleText(device), long = true)
                         false
                     }
                     else -> {
@@ -478,12 +506,16 @@ object MobileCastManager {
 
     private fun unreachableText(device: CastDevice) = "${device.name} antwortet nicht. Ist ABI TV dort geöffnet?"
 
+    /** Ab Android 10 kann ABI TV den Player nur öffnen, wenn die App dort gerade zu sehen ist. */
+    private fun notVisibleText(device: CastDevice) = "Öffne ABI TV auf ${device.name} und versuche es dann noch einmal."
+
     /**
      * Steuerung: "play", "pause", "toggle", "seek", "seek_by".
      */
     fun controlTv(action: String, arg: Long = 0L) {
         val device = _connectedDevice.value ?: return
         scope.launch {
+            if (verifiedDeviceId != device.id && !answersAs(device)) return@launch
             try {
                 val payload = JsonObject().apply {
                     addProperty("action", action)
@@ -501,6 +533,13 @@ object MobileCastManager {
         }
     }
 
+    /**
+     * Wie [isAtSavedAddress], aber mit mehr Zeit für langsame Fernseher. Vor jeder Anfrage mit Token nötig: Der Router
+     * kann die Adresse inzwischen einem anderen Gerät gegeben haben, und das bekäme sonst unser Token.
+     */
+    private fun answersAs(device: CastDevice): Boolean =
+        device.tvId.isEmpty() || probe(device, httpClient)?.tvId == device.tvId
+
     /** Antwortet unter der gespeicherten Adresse noch genau dieses Gerät (und kein anderes)? */
     private fun isAtSavedAddress(device: CastDevice): Boolean {
         val answer = probe(device) ?: return false
@@ -510,13 +549,14 @@ object MobileCastManager {
 
     /**
      * Verbundenes Gerät mit aktueller Adresse: Antwortet es nicht mehr, wird es an seiner Kennung im WLAN
-     * gesucht. Ohne Fund bleibt es beim bisherigen, dann meldet das Senden den Fehler.
+     * gesucht. Null, wenn es nirgends antwortet.
      */
-    private suspend fun locate(device: CastDevice): CastDevice {
+    private suspend fun locate(device: CastDevice): CastDevice? {
         if (device.tvId.isEmpty() || isAtSavedAddress(device)) return device
         // Die Suche dauert einige Sekunden: sagen, was passiert
         toast("Suche ${device.name} …", long = true)
-        val found = findDeviceById(device.tvId)?.takeIf { it.id != device.id } ?: return device
+        val found = findDeviceById(device.tvId) ?: return device.takeIf { answersAs(it) }
+        if (found.id == device.id) return device
         moveConnection(device, found)
         return found
     }
@@ -528,6 +568,7 @@ object MobileCastManager {
     }
 
     private fun finishConnect(device: CastDevice, announce: Boolean = true) {
+        disconnectedByUser = false
         _connectedDevice.value = device
         addDiscovered(device)
         prefs.edit()
@@ -542,8 +583,15 @@ object MobileCastManager {
         if (announce) toast("Mit ${device.name} verbunden")
     }
 
-    /** Der TV kennt unser Token nicht mehr (z. B. "Kopplungen entfernen" am TV). */
-    private fun onUnauthorized(device: CastDevice) {
+    /**
+     * Der TV kennt unser Token nicht mehr (z. B. "Kopplungen entfernen" am TV). False, wenn unter der Adresse
+     * inzwischen ein anderes Gerät antwortet: Dessen Ablehnung sagt nichts über unsere Kopplung, sie bleibt.
+     */
+    private fun onUnauthorized(device: CastDevice): Boolean {
+        if (!answersAs(device)) {
+            Log.w(TAG, "${device.name} abgelehnt, aber unter ${device.id} antwortet ein anderes Gerät")
+            return false
+        }
         if (device.tvId.isNotEmpty()) prefs.edit().remove(KEY_TOKEN_PREFIX + device.tvId).apply()
         if (_connectedDevice.value?.id == device.id) {
             _connectedDevice.value = null
@@ -551,6 +599,7 @@ object MobileCastManager {
             statusPollJob?.cancel()
         }
         toast("Die Kopplung mit ${device.name} wurde aufgehoben. Bitte neu verbinden.")
+        return true
     }
 
     // ------------------- Für den Abgleich (MobileSyncManager) -------------------
@@ -616,11 +665,17 @@ object MobileCastManager {
 
     private fun startStatusPolling(device: CastDevice) {
         statusPollJob?.cancel()
+        verifiedDeviceId = null
         statusPollJob = scope.launch {
             var failures = 0
             while (isActive && _connectedDevice.value?.id == device.id) {
                 var answered = false
                 try {
+                    // Am Anfang und nach jedem Aussetzer prüfen, dass dort noch dasselbe Gerät antwortet
+                    if (verifiedDeviceId != device.id) {
+                        if (!answersAs(device)) throw IOException("${device.id} ist nicht ${device.name}")
+                        verifiedDeviceId = device.id
+                    }
                     val req = authorizedRequest(device, "/status").build()
                     httpClient.newCall(req).execute().use { res ->
                         if (res.code == 401) {
@@ -641,6 +696,7 @@ object MobileCastManager {
                         }
                     }
                 } catch (_: Exception) {}
+                if (!answered) verifiedDeviceId = null
                 failures = if (answered) 0 else failures + 1
                 // Fernseher aus oder App dort beendet: nicht weiter "läuft" anzeigen. Danach seltener fragen,
                 // damit die Anzeige zurückkommt, sobald er wieder antwortet
@@ -759,12 +815,12 @@ object MobileCastManager {
     /**
      * Fragt /ping ab. Liefert das Gerät mit Kennung und Protokollversion, oder null, wenn dort kein ABI TV läuft.
      */
-    private fun probe(device: CastDevice): CastDevice? {
+    private fun probe(device: CastDevice, client: OkHttpClient = probeClient): CastDevice? {
         return try {
             val req = Request.Builder()
                 .url("http://${device.hostAddress}:${device.port}/ping")
                 .build()
-            probeClient.newCall(req).execute().use { res ->
+            client.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return null
                 val obj = JsonParser.parseString(res.body?.string().orEmpty()).asJsonObject
                 if (obj.get("service")?.asString != "aniworld_tv_cast") return null

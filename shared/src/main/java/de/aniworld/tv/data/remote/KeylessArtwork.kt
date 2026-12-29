@@ -3,6 +3,7 @@ package de.aniworld.tv.data.remote
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
@@ -62,11 +63,14 @@ object KeylessArtwork {
             if (isMiss && age < MISS_RETRY_MS) return null
         }
         return withContext(Dispatchers.IO) {
-            val found = runCatching {
+            val found = catchingUnlessCancelled {
                 when (kind) {
                     Kind.TV -> tvmaze(title, year)
-                    // Fällt Kitsu aus, trotzdem AniList versuchen
-                    Kind.ANIME -> runCatching { kitsu(title, year) }.getOrNull() ?: anilist(title)
+                    // Fällt Kitsu aus, trotzdem AniList versuchen; "nicht gefunden" gilt aber nur, wenn beide geantwortet haben
+                    Kind.ANIME -> {
+                        val fromKitsu = catchingUnlessCancelled { kitsu(title, year) }
+                        fromKitsu.getOrNull() ?: anilist(title) ?: fromKitsu.getOrThrow()
+                    }
                     Kind.MOVIE -> movie(title, year)
                 }
             }.onFailure { AppLog.w(TAG, "Suche nach \"$title\" fehlgeschlagen: ${it.message}") }
@@ -99,7 +103,7 @@ object KeylessArtwork {
             // S.to führt viele Serien unter dem deutschen Titel ("Dexter: Wiedererwachen"), TVmaze unter dem
             // englischen: dann über Wikidata die IMDb-Nummer suchen und damit bei TVmaze nachschlagen
             ?: wikidataImdb(title, year, film = false)?.let { imdb ->
-                runCatching { getJson("https://api.tvmaze.com/lookup/shows", mapOf("imdb" to imdb)).objOrNull() }.getOrNull()
+                getJson("https://api.tvmaze.com/lookup/shows", mapOf("imdb" to imdb)).objOrNull()
             }
             ?: return null
         val id = show.get("id")?.asInt ?: return null
@@ -139,7 +143,12 @@ object KeylessArtwork {
             .header("Accept", "application/json")
             .post(query.toRequestBody("application/json".toMediaType()))
             .build()
-        val json = HttpClient.okHttp.newCall(request).execute().use { JsonParser.parseString(it.body?.string().orEmpty()) }
+        val json = HttpClient.okHttp.newCall(request).execute().use { response ->
+            // 404: AniList kennt den Titel nicht. Alles andere (z. B. 429, zu viele Anfragen) ist ein Ausfall
+            if (response.code == 404) return null
+            check(response.isSuccessful) { "HTTP ${response.code}" }
+            JsonParser.parseString(response.body?.string().orEmpty())
+        }
         val banner = json.objOrNull()?.get("data")?.objOrNull()?.get("Media")?.objOrNull()?.string("bannerImage") ?: return null
         return TmdbArtwork.Artwork(banner, null, kind = TmdbArtwork.Kind.TV)
     }
@@ -183,10 +192,12 @@ object KeylessArtwork {
 
     // ------------------- Helfer -------------------
 
+    /** 404 ("kennen wir nicht") liefert JsonNull, jeder andere Fehler eine Ausnahme. */
     private fun getJson(url: String, params: Map<String, String>, accept: String = "application/json"): JsonElement {
         val full = url.toHttpUrl().newBuilder().apply { params.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val request = Request.Builder().url(full).header("User-Agent", USER_AGENT).header("Accept", accept).build()
         HttpClient.okHttp.newCall(request).execute().use { response ->
+            if (response.code == 404) return JsonNull.INSTANCE
             check(response.isSuccessful) { "HTTP ${response.code}" }
             return JsonParser.parseString(response.body?.string().orEmpty())
         }

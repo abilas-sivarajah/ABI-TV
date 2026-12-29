@@ -83,6 +83,8 @@ import java.awt.FileDialog
 import javax.swing.JFileChooser
 import java.io.File
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import de.aniworld.pc.ui.theme.AccentCyan
 import de.aniworld.pc.ui.theme.BgElevated
 import de.aniworld.pc.ui.theme.BgPrimary
@@ -97,8 +99,18 @@ import kotlinx.coroutines.launch
 private val LiveRed = Color(0xFFEF4444)
 private const val CUSTOM_CATEGORY = "custom"
 
+/** Gewählter Reiter und Suche; liegt außerhalb des Bildschirms, weil der Player ihn am PC ganz ersetzt. */
+class LiveTvUiState {
+    var selectedCategory by mutableStateOf("all")
+    var userPickedTab by mutableStateOf(false)
+    // Gewählte Unterreiter je Ebene unterhalb des Land-/Ordner-Reiters
+    var treePath by mutableStateOf<List<String>>(emptyList())
+    var query by mutableStateOf("")
+}
+
 @Composable
 fun LiveTvScreen(
+    state: LiveTvUiState,
     onPlayChannel: (LiveTvChannel) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -106,11 +118,10 @@ fun LiveTvScreen(
     var customError by remember { mutableStateOf<String?>(null) }
     var trees by remember { mutableStateOf<List<LiveTvNode>>(emptyList()) }
     var customGrouped by remember { mutableStateOf(false) }
-    var selectedCategory by remember { mutableStateOf("all") }
-    var userPickedTab by remember { mutableStateOf(false) }
-    // Gewählte Unterreiter je Ebene unterhalb des Land-/Ordner-Reiters
-    var treePath by remember { mutableStateOf<List<String>>(emptyList()) }
-    var query by remember { mutableStateOf("") }
+    var selectedCategory by state::selectedCategory
+    var userPickedTab by state::userPickedTab
+    var treePath by state::treePath
+    var query by state::query
     var isLoading by remember { mutableStateOf(true) }
     var focusedChannel by remember { mutableStateOf<LiveTvChannel?>(null) }
     val scope = rememberCoroutineScope()
@@ -712,9 +723,17 @@ private fun CustomM3uInput(onSaved: () -> Unit) {
         val chosen = dialog.file?.let { File(dialog.directory, it) } ?: return
         runCatching {
             val targetDir = File(AppDirs.dataDir, "eigene-m3u").apply { mkdirs() }
-            targetDir.listFiles()?.forEach { it.delete() }
             val copy = File(targetDir, chosen.name)
-            chosen.copyTo(copy, overwrite = true)
+            // Die alte Liste erst löschen, wenn die neue vollständig da ist. Gewählt sein kann auch genau
+            // die Kopie in diesem Ordner
+            val tmp = File.createTempFile("neu", ".tmp", targetDir)
+            try {
+                chosen.copyTo(tmp, overwrite = true)
+                Files.move(tmp.toPath(), copy.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                tmp.delete()
+            }
+            targetDir.listFiles()?.filter { !it.name.equals(copy.name, ignoreCase = true) }?.forEach { it.delete() }
             copy
         }.onSuccess { copy ->
             save(copy.toURI().toString())

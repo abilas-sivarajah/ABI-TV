@@ -53,6 +53,7 @@ object LetterboxdAccount {
     private const val TAG = "LetterboxdAccount"
     private const val HOME_URL = "https://letterboxd.com/"
     private const val SIGN_IN_URL = "https://letterboxd.com/sign-in/"
+    private const val ENCRYPTED_PREFIX = "enc:"
 
     /** Wird in Main.kt gesetzt. */
     lateinit var chromium: ChromiumStreamExtractor
@@ -89,13 +90,32 @@ object LetterboxdAccount {
 
     /** Beim Start: gespeicherte Anmeldung laden und den Watchlist-Abgleich starten. */
     fun start(scope: CoroutineScope) {
-        val saved = runCatching { gson.fromJson(sessionFile.readText(Charsets.UTF_8), Session::class.java) }.getOrNull()
+        val saved = readSession()
         if (saved != null && saved.cookies.isNotEmpty()) {
             _username.value = saved.username
             scope.launch { restoreCookies(saved.cookies) }
         }
         startWatchlistSync(scope)
     }
+
+    /** Mit den Cookies ist man bei Letterboxd angemeldet, deshalb wie den IPTV-Link nur verschlüsselt ablegen. */
+    private fun writeSession(session: Session) {
+        val json = gson.toJson(session)
+        val codec = LocalStorage.secretCodec
+        sessionFile.parentFile?.mkdirs()
+        sessionFile.writeText(if (codec != null) ENCRYPTED_PREFIX + codec.encrypt(json) else json, Charsets.UTF_8)
+    }
+
+    private fun readSession(): Session? = runCatching {
+        if (!sessionFile.isFile) return null
+        val stored = sessionFile.readText(Charsets.UTF_8)
+        val encrypted = stored.startsWith(ENCRYPTED_PREFIX)
+        val json = if (encrypted) LocalStorage.secretCodec?.decrypt(stored.removePrefix(ENCRYPTED_PREFIX)) else stored
+        val session = json?.let { gson.fromJson(it, Session::class.java) }
+        // Klartext aus älteren Versionen gleich ersetzen
+        if (session != null && !encrypted && LocalStorage.secretCodec != null) writeSession(session)
+        session
+    }.onFailure { AppLog.w(TAG, "Letterboxd-Sitzung nicht lesbar: ${it.message}") }.getOrNull()
 
     private suspend fun restoreCookies(cookies: List<SavedCookie>) {
         val manager = runCatching { chromium.cookieManager() }.getOrElse {
@@ -130,10 +150,8 @@ object LetterboxdAccount {
         })
         val cookies = if (started) withTimeoutOrNull(5_000) { done.await() } ?: collected.toList() else emptyList()
         if (cookies.isEmpty()) return
-        runCatching {
-            sessionFile.parentFile?.mkdirs()
-            sessionFile.writeText(gson.toJson(Session(username, cookies)), Charsets.UTF_8)
-        }.onFailure { AppLog.w(TAG, "Letterboxd-Sitzung nicht gespeichert: ${it.message}") }
+        runCatching { writeSession(Session(username, cookies)) }
+            .onFailure { AppLog.w(TAG, "Letterboxd-Sitzung nicht gespeichert: ${it.message}") }
     }
 
     /** Abmelden: gespeicherte Sitzung und Letterboxd-Cookies löschen. */

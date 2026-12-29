@@ -36,6 +36,8 @@ object LocalStorage {
     /** Favoriten im Klartext (ältere Versionen oder wenn das Gerät nicht verschlüsseln kann). */
     private const val KEY_FAVORITE_CHANNELS = "live_favorite_channels_v1"
     private const val KEY_FAVORITE_CHANNELS_ENCRYPTED = "live_favorite_channels_v2"
+    /** Verschlüsselte Listen, die beim Speichern nicht lesbar waren; siehe [saveFavoriteChannels]. */
+    private const val KEY_FAVORITE_CHANNELS_UNREADABLE = "live_favorite_channels_unreadable_v1"
     private const val KEY_LETTERBOXD_USERS = "letterboxd_users_v1"
     // Für den Abgleich mit dem Sync-Gerät: wann ein Titel auf die Merkliste kam bzw. entfernt wurde
     private const val KEY_WATCHLIST_ADDED = "watchlist_added_v1"
@@ -92,6 +94,7 @@ object LocalStorage {
         _watchlistFlow.value = readWatchlist()
         _progressFlow.value = readProgressList()
         _watchedEpisodesFlow.value = readWatchedEpisodes()
+        _preferredLanguageFlow.value = preferredLanguage
         migrateLegacyEpisodePaths()
         watchlistAdded = readLongMap(KEY_WATCHLIST_ADDED)
         watchlistRemoved = readLongMap(KEY_WATCHLIST_REMOVED)
@@ -107,7 +110,8 @@ object LocalStorage {
 
     /** Sender favorisieren bzw. entfernen; true = jetzt Favorit. */
     fun toggleFavoriteChannel(streamUrl: String): Boolean {
-        val current = _favoriteChannelsFlow.value
+        // Ging beim Start das Entschlüsseln nicht, jetzt noch einmal versuchen
+        val current = _favoriteChannelsFlow.value + if (favoritesIncomplete) loadFavoriteChannels() else emptySet()
         val updated = if (streamUrl in current) current - streamUrl else current + streamUrl
         saveFavoriteChannels(updated)
         _favoriteChannelsFlow.value = updated
@@ -117,6 +121,9 @@ object LocalStorage {
     /**
      * Senderadressen von IPTV-Anbietern enthalten Benutzername und Passwort, deshalb nur verschlüsselt
      * ablegen. Ohne [secretCodec] bleibt es wie bei [customM3uUrl] beim Klartext.
+     *
+     * Eine gespeicherte Liste, die sich gerade nicht entschlüsseln lässt (der Android-Keystore fällt manchmal
+     * kurz aus), wird nicht überschrieben, sondern aufgehoben: Ist sie wieder lesbar, sind die Favoriten zurück.
      */
     private fun saveFavoriteChannels(channels: Set<String>) {
         val encrypted = secretCodec?.let { codec ->
@@ -126,20 +133,35 @@ object LocalStorage {
             prefs.putStringSet(KEY_FAVORITE_CHANNELS, channels)
             return
         }
+        val unreadable = storedFavoriteLists().filterTo(HashSet()) { decryptFavorites(it) == null }
+        if (unreadable != prefs.getStringSet(KEY_FAVORITE_CHANNELS_UNREADABLE, emptySet())) {
+            prefs.putStringSet(KEY_FAVORITE_CHANNELS_UNREADABLE, unreadable)
+        }
         prefs.putString(KEY_FAVORITE_CHANNELS_ENCRYPTED, encrypted)
         if (prefs.getStringSet(KEY_FAVORITE_CHANNELS, emptySet()).isNotEmpty()) {
             prefs.putStringSet(KEY_FAVORITE_CHANNELS, emptySet())
         }
     }
 
-    private fun readEncryptedFavoriteChannels(): Set<String> {
-        val raw = prefs.getString(KEY_FAVORITE_CHANNELS_ENCRYPTED, "").orEmpty()
-        if (!raw.startsWith(SECRET_PREFIX)) return emptySet()
-        val json = secretCodec?.decrypt(raw.removePrefix(SECRET_PREFIX)) ?: return emptySet()
-        return runCatching {
-            gson.fromJson<Set<String>>(json, object : TypeToken<Set<String>>() {}.type)
-        }.getOrNull().orEmpty()
+    /** Mindestens eine gespeicherte Liste ließ sich beim letzten Lesen nicht entschlüsseln. */
+    @Volatile
+    private var favoritesIncomplete = false
+
+    private fun loadFavoriteChannels(): Set<String> {
+        val lists = storedFavoriteLists().map { decryptFavorites(it) }
+        favoritesIncomplete = lists.any { it == null }
+        return lists.filterNotNull().flatten().toSet() + prefs.getStringSet(KEY_FAVORITE_CHANNELS, emptySet())
     }
+
+    private fun storedFavoriteLists(): Set<String> =
+        (prefs.getStringSet(KEY_FAVORITE_CHANNELS_UNREADABLE, emptySet()) + prefs.getString(KEY_FAVORITE_CHANNELS_ENCRYPTED, "").orEmpty())
+            .filterTo(LinkedHashSet()) { it.startsWith(SECRET_PREFIX) }
+
+    /** Null = gerade nicht lesbar (nicht dasselbe wie "keine Favoriten"). */
+    private fun decryptFavorites(stored: String): Set<String>? = runCatching {
+        secretCodec?.decrypt(stored.removePrefix(SECRET_PREFIX))
+            ?.let { gson.fromJson<Set<String>>(it, object : TypeToken<Set<String>>() {}.type) }
+    }.getOrNull()
 
     // ------------------- Letterboxd-Benutzer -------------------
 
@@ -157,6 +179,10 @@ object LocalStorage {
 
     // ------------------- Bevorzugte Sprache -------------------
 
+    private val _preferredLanguageFlow = MutableStateFlow(LanguageOption.GER_DUB)
+    /** Für Bildschirme, die offen bleiben, während im Player die Sprache gewechselt wird. */
+    val preferredLanguageFlow: StateFlow<LanguageOption> = _preferredLanguageFlow.asStateFlow()
+
     var preferredLanguage: LanguageOption
         get() {
             val key = prefs.getInt(KEY_PREFERRED_LANG, LanguageOption.GER_DUB.langKey)
@@ -164,6 +190,7 @@ object LocalStorage {
         }
         set(value) {
             prefs.putInt(KEY_PREFERRED_LANG, value.langKey)
+            _preferredLanguageFlow.value = value
         }
 
     // ------------------- GitHub Auto-Update -------------------
@@ -209,9 +236,8 @@ object LocalStorage {
         val raw = prefs.getString(KEY_CUSTOM_M3U_URL, "") ?: ""
         if (raw.isNotBlank() && !raw.startsWith(SECRET_PREFIX)) customM3uUrl = raw
 
-        val plainFavorites = prefs.getStringSet(KEY_FAVORITE_CHANNELS, emptySet())
-        val favorites = readEncryptedFavoriteChannels() + plainFavorites
-        if (plainFavorites.isNotEmpty()) saveFavoriteChannels(favorites)
+        val favorites = loadFavoriteChannels()
+        if (prefs.getStringSet(KEY_FAVORITE_CHANNELS, emptySet()).isNotEmpty()) saveFavoriteChannels(favorites)
         _favoriteChannelsFlow.value = favorites
     }
 

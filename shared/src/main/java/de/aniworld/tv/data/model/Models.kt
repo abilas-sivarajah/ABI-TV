@@ -45,7 +45,7 @@ data class AnimeCard(
         get() = slug.startsWith("filmpalast:") || slug.contains("filmpalast.to")
 
     val isHdFilme: Boolean
-        get() = slug.startsWith("hdfilme:") || slug.contains("hd-filme.one")
+        get() = HdFilmeRef.matches(slug)
 
     val isSto: Boolean
         get() = SerienStreamRef.matches(slug)
@@ -63,10 +63,7 @@ data class AnimeCard(
                     .trim()
                 "filmpalast:${if (rel.startsWith("/")) rel else "/$rel"}"
             }
-            isHdFilme -> {
-                val rel = slug.removePrefix("hdfilme:").removePrefix("https://hd-filme.one").trim()
-                "hdfilme:${if (rel.startsWith("/")) rel else "/$rel"}"
-            }
+            isHdFilme -> HdFilmeRef.PREFIX + HdFilmeRef.relativePath(slug)
             isSto -> "${SerienStreamRef.PREFIX}${SerienStreamRef.bareSlug(slug)}"
             isKissAsian -> "${KissAsianRef.PREFIX}${KissAsianRef.bareSlug(slug)}"
             else -> {
@@ -88,6 +85,20 @@ data class AnimeCard(
             isKissAsian -> "/series/${KissAsianRef.bareSlug(slug)}/"
             else -> "/anime/$cleanSlug"
         }
+}
+
+/** Erkennt HD-Filme-Slugs und -Adressen. Die Endung zählt nicht mit: Die Seite zieht öfter um (.one, .today, .stream). */
+object HdFilmeRef {
+    const val PREFIX = "hdfilme:"
+    private val ADDRESS = Regex("""^(?:https?:)?(?://)?(?:www\.)?hd-filme\.[a-z]+(?=/|$)""")
+
+    fun matches(slug: String): Boolean = slug.startsWith(PREFIX) || ADDRESS.containsMatchIn(slug)
+
+    /** Pfad auf der Seite, z. B. "/filme1/603-matrix-stream". */
+    fun relativePath(slug: String): String {
+        val rel = slug.removePrefix(PREFIX).trim().replace(ADDRESS, "")
+        return if (rel.startsWith("/")) rel else "/$rel"
+    }
 }
 
 /**
@@ -270,14 +281,32 @@ fun episodeLabel(seasonLabel: String, number: Int, separator: String = " "): Str
 
 /** Staffel, deren Folgen gerade geladen sind; genau eine, damit nicht zwei Knöpfe hervorgehoben sind. */
 val AnimeDetail.shownSeason: SeasonLink?
-    get() = seasons.firstOrNull { currentSeasonPath.endsWith(it.path) }
+    get() = seasons.firstOrNull { it.path == currentSeasonPath }
+        ?: seasons.firstOrNull { isPathSuffix(it.path, currentSeasonPath) }
         ?: seasons.firstOrNull { season -> season.label == episodes.firstOrNull()?.seasonLabel }
         ?: seasons.firstOrNull { !it.isMovies }
 
-/** Nächste reguläre Staffel nach der Staffel [currentLabel] (ohne "Filme"); null, wenn es keine gibt. */
+/** Endet [full] mit dem Pfad [suffix]? Nur an einer Pfadgrenze, sonst passte "1" auch auf Staffel "11". */
+private fun isPathSuffix(suffix: String, full: String): Boolean {
+    val end = suffix.trim('/')
+    return end.isNotEmpty() && full.trimEnd('/').endsWith("/$end")
+}
+
+/** Sind Folgen zum Abspielen dabei? Ohne war es meist eine Schutz- oder Fehlerseite, die nicht gemerkt werden darf. */
+val AnimeDetail.hasPlayableEpisodes: Boolean
+    get() = episodes.any { it.path != EMPTY_HDFILME_PATH }
+
+/** Pfad, den HD-Filme liefert, wenn auf der Seite kein Player gefunden wurde. */
+private const val EMPTY_HDFILME_PATH = "hdfilme_direct:"
+
+/**
+ * Nächste reguläre Staffel nach der Staffel [currentLabel] (ohne "Filme"); null, wenn es keine gibt. Nach den
+ * "Filmen" auch nicht: Sie stehen in der Liste vor Staffel 1, sind aber nicht deren Vorgeschichte.
+ */
 fun List<SeasonLink>.nextAfter(currentLabel: String): SeasonLink? {
     val index = indexOfFirst { it.label == currentLabel }
-    return if (index < 0) null else drop(index + 1).firstOrNull { !it.isMovies }
+    if (index < 0 || this[index].isMovies) return null
+    return drop(index + 1).firstOrNull { !it.isMovies }
 }
 
 enum class SearchScope(

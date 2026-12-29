@@ -90,7 +90,7 @@ fun DetailScreen(
 ) {
     var detail by remember { mutableStateOf<AnimeDetail?>(null) }
     var selectedSeasonPath by remember { mutableStateOf<String?>(null) }
-    var selectedLanguage by remember { mutableStateOf(LocalStorage.preferredLanguage) }
+    val selectedLanguage by LocalStorage.preferredLanguageFlow.collectAsState()
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var retryKey by remember { mutableStateOf(0) }
@@ -393,7 +393,6 @@ fun DetailScreen(
                                     isSelected = selectedLanguage == lang,
                                     badgeColor = Color(lang.badgeColorHex),
                                     onClick = {
-                                        selectedLanguage = lang
                                         LocalStorage.preferredLanguage = lang
                                     }
                                 )

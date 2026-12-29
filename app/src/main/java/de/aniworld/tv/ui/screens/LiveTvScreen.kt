@@ -48,6 +48,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
@@ -356,6 +357,9 @@ private fun ChannelGrid(
     }
 }
 
+private val KeyEvent.isOkKey: Boolean
+    get() = key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter
+
 /** Optionen zu einem Sender: oben Abspielen, darunter Favorisieren (Hoch/Runter, OK). */
 @Composable
 private fun ChannelOptionsDialog(
@@ -366,9 +370,16 @@ private fun ChannelOptionsDialog(
     onDismiss: () -> Unit
 ) {
     val firstFocus = remember { FocusRequester() }
+    // Beim Öffnen ist OK vom langen Drücken noch unten: erst ein neuer Druck zählt, sonst liefe der Sender sofort los
+    var okPressedAnew by remember { mutableStateOf(false) }
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
+                .onPreviewKeyEvent { event ->
+                    if (okPressedAnew || !event.isOkKey) return@onPreviewKeyEvent false
+                    okPressedAnew = event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0
+                    !okPressedAnew
+                }
                 .width(420.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(BgElevated)
@@ -798,8 +809,7 @@ fun TvChannelCard(
             )
             // OK lange gehalten: Optionen statt Abspielen (das Loslassen danach löst keinen Klick aus)
             .onPreviewKeyEvent { event ->
-                val center = event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter
-                if (!center || onLongPress == null) return@onPreviewKeyEvent false
+                if (!event.isOkKey || onLongPress == null) return@onPreviewKeyEvent false
                 when {
                     event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0 -> {
                         longPressed = false

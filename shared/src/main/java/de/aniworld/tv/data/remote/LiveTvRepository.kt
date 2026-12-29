@@ -1,5 +1,6 @@
 package de.aniworld.tv.data.remote
 
+import de.aniworld.tv.data.local.EncryptedTextFile
 import de.aniworld.tv.data.local.LocalStorage
 import de.aniworld.tv.data.model.LiveTvCategory
 import de.aniworld.tv.data.model.LiveTvChannel
@@ -508,37 +509,54 @@ object LiveTvRepository {
 
     // ------------------- Kopie der eigenen Liste -------------------
 
+    private const val COPY_KEY = "custom-list.key"
+    private const val COPY_ENCRYPTED = "custom-list.enc"
+    /** Klartext: nur aus älteren Versionen oder wenn das Gerät nicht verschlüsseln kann. */
+    private const val COPY_PLAIN = "custom-list.m3u"
+
     /** Neben der Kopie steht nur ein Fingerabdruck der Adresse, nicht die Adresse selbst. */
     private fun copyKey(url: String): String =
         java.security.MessageDigest.getInstance("SHA-256")
             .digest(url.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
+    /** Jede Senderadresse enthält Benutzername und Passwort: verschlüsselt ablegen, wo das Gerät es kann. */
     private fun saveCustomCopy(url: String, body: String) {
         if (url.startsWith("file:", ignoreCase = true)) return
         val dir = copyDir ?: return
         runCatching {
             dir.mkdirs()
-            File(dir, "custom-list.m3u").writeText(body, Charsets.UTF_8)
-            File(dir, "custom-list.key").writeText(copyKey(url), Charsets.UTF_8)
+            val key = File(dir, COPY_KEY)
+            // Zuerst weg damit: Bricht das Schreiben ab, gehört die Kopie sonst zur falschen Adresse
+            key.delete()
+            val codec = LocalStorage.secretCodec
+            if (codec != null) {
+                EncryptedTextFile.write(File(dir, COPY_ENCRYPTED), codec, body)
+                File(dir, COPY_PLAIN).delete()
+            } else {
+                File(dir, COPY_PLAIN).writeText(body, Charsets.UTF_8)
+                File(dir, COPY_ENCRYPTED).delete()
+            }
+            key.writeText(copyKey(url), Charsets.UTF_8)
         }.onFailure { AppLog.w(TAG, "Kopie der eigenen Liste nicht gespeichert", it) }
     }
 
     private fun readCustomCopy(url: String): String? {
         val dir = copyDir ?: return null
         return runCatching {
-            val keyFile = File(dir, "custom-list.key")
-            if (!keyFile.isFile || keyFile.readText(Charsets.UTF_8) != copyKey(url)) null
-            else File(dir, "custom-list.m3u").takeIf { it.isFile }?.readText(Charsets.UTF_8)
+            val keyFile = File(dir, COPY_KEY)
+            if (!keyFile.isFile || keyFile.readText(Charsets.UTF_8) != copyKey(url)) return null
+            val codec = LocalStorage.secretCodec
+            codec?.let { EncryptedTextFile.read(File(dir, COPY_ENCRYPTED), it) }
+                ?: File(dir, COPY_PLAIN).takeIf { it.isFile }?.readText(Charsets.UTF_8)
+                    // Klartext aus älteren Versionen gleich verschlüsseln
+                    ?.also { if (codec != null) saveCustomCopy(url, it) }
         }.getOrNull()
     }
 
     private fun deleteCustomCopy() {
         val dir = copyDir ?: return
-        runCatching {
-            File(dir, "custom-list.m3u").delete()
-            File(dir, "custom-list.key").delete()
-        }
+        runCatching { listOf(COPY_KEY, COPY_ENCRYPTED, COPY_PLAIN).forEach { File(dir, it).delete() } }
     }
 
     private fun loadFolder(forceRefresh: Boolean, errors: MutableList<String>): FolderChannels {

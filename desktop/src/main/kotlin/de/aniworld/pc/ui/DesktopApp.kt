@@ -219,8 +219,9 @@ fun DesktopApp(chromium: ChromiumStreamExtractor) {
             }
         }
 
-        // Update-Dialog als Overlay
-        availableRelease?.let { release ->
+        // Update-Dialog als Overlay. Nicht während der Player offen ist: Er läge unsichtbar hinter dem VLC-Bild
+        // und erscheint darum erst, wenn der Player zu ist
+        availableRelease?.takeIf { playRequest == null }?.let { release ->
             TvUpdateOverlay(release = release, onDismiss = { availableRelease = null })
         }
 

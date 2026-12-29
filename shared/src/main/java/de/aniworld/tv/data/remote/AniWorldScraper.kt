@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 object AniWorldScraper {
@@ -272,22 +273,30 @@ object AniWorldScraper {
     @Volatile
     private var atoZCatalog: List<CatalogEntry>? = null
     private val atoZLock = kotlinx.coroutines.sync.Mutex()
+    private var atoZError: Throwable? = null
+    private var atoZFailedAt = 0L
+    private const val ATOZ_RETRY_DELAY_MS = 10_000L
 
     /** Alle Animes aus "/animes" (Titel und alternative Titel), einmal pro App-Start geladen. */
     private suspend fun loadAtoZ(): List<CatalogEntry> = atoZLock.withLock {
         atoZCatalog?.let { return@withLock it }
-        val entries = withContext(Dispatchers.IO) {
-            try {
+        // Nach einem Fehlschlag nicht bei jedem Tastendruck die komplette Liste neu anfragen
+        atoZError?.let { if (System.currentTimeMillis() - atoZFailedAt < ATOZ_RETRY_DELAY_MS) throw it }
+
+        val loaded = catchingUnlessCancelled {
+            withContext(Dispatchers.IO) {
                 val (_, html) = HttpClient.getHtml("/animes", requireSuccess = true)
                 parseAtoZ(Jsoup.parse(html, HttpClient.BASE_URL))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                emptyList()
+                    .ifEmpty { throw IOException("Titelliste von AniWorld ist leer") }
             }
+        }.onFailure {
+            atoZError = it
+            atoZFailedAt = System.currentTimeMillis()
         }
-        if (entries.isNotEmpty()) atoZCatalog = entries
-        entries
+        loaded.getOrThrow().also {
+            atoZCatalog = it
+            atoZError = null
+        }
     }
 
     private fun parseAtoZ(doc: Document): List<CatalogEntry> {
@@ -338,7 +347,6 @@ object AniWorldScraper {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return emptyList()
         val catalog = loadAtoZ()
-        if (catalog.isEmpty()) return emptyList()
         val byTitle = catalog.mapNotNull { entry ->
             TitleSearch.matchPosition(entry.card.title, trimmed)?.let { entry to it }
         }

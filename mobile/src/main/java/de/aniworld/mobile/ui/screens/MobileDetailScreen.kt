@@ -112,7 +112,7 @@ fun MobileDetailScreen(
     }
     val savedProgress = resumeEntry
     // Die Sprache wird im Player gewählt und gemerkt; nach der Rückkehr gilt die neue
-    val selectedLanguage = remember(progressList) { LocalStorage.preferredLanguage }
+    val selectedLanguage by LocalStorage.preferredLanguageFlow.collectAsState()
 
     LaunchedEffect(animeSlug, selectedSeasonPath, retryKey) {
         isLoading = true

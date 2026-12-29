@@ -60,16 +60,14 @@ object KissAsianScraper {
     suspend fun fetchHomeSections(): List<CatalogSection> = withContext(Dispatchers.IO) {
         val sections = mutableListOf<CatalogSection>()
 
-        fun load(path: String) = async { runCatching { fetchCategory(path) }.getOrDefault(emptyList()) }
-        val popularJob = load("/series/?status=&type=Drama&order=popular")
-        val updateJob = load("/series/?status=&type=Drama&order=update")
-        val romanceJob = load("/genres/romance/")
-        val thrillerJob = load("/genres/thriller/")
-
-        val popular = popularJob.await()
-        val updates = updateJob.await()
-        val romance = romanceJob.await()
-        val thriller = thrillerJob.await()
+        val (popular, updates, romance, thriller) = listOf(
+            "/series/?status=&type=Drama&order=popular",
+            "/series/?status=&type=Drama&order=update",
+            "/genres/romance/",
+            "/genres/thriller/"
+        ).map { path -> async { catchingUnlessCancelled { fetchCategory(path) } } }
+            .awaitAll()
+            .orThrowIfNothingLoaded()
 
         if (popular.isNotEmpty()) {
             sections.add(CatalogSection("kissasian_popular", "🌏 Beliebte Asian Dramas (KissAsian)", popular.take(24)))
@@ -91,9 +89,13 @@ object KissAsianScraper {
         val cleanPath = categoryPath.removePrefix(PREFIX)
         val baseUrl = if (cleanPath.startsWith("http")) cleanPath else "$BASE_URL${if (cleanPath.startsWith("/")) cleanPath else "/$cleanPath"}"
         val fullUrl = buildPagedUrl(baseUrl, page)
-        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/")
-        val doc = Jsoup.parse(html, BASE_URL)
-        parseSeriesCards(doc)
+        // Hinter der letzten Seite kommt nichts mehr; auf Seite 1 ist auch 404 ein Fehler
+        if (page > 1) emptyOn404 { fetchCards(fullUrl) } else fetchCards(fullUrl)
+    }
+
+    private fun fetchCards(url: String): List<AnimeCard> {
+        val (_, html) = HttpClient.getHtml(url, "$BASE_URL/", requireSuccess = true)
+        return parseSeriesCards(Jsoup.parse(html, BASE_URL))
     }
 
     private fun buildPagedUrl(baseUrl: String, page: Int): String {
@@ -196,13 +198,22 @@ object KissAsianScraper {
             detailCache[cacheKey]?.let { return@withContext it }
 
             val targetUrl = "$BASE_URL/series/$cleanSlug/"
-            var (currentUrl, html) = HttpClient.getHtml(targetUrl, "$BASE_URL/")
+            val seriesPage = try {
+                HttpClient.getHtml(targetUrl, "$BASE_URL/", requireSuccess = true)
+            } catch (e: HttpStatusException) {
+                if (e.code != 404) throw e
+                null
+            }
+            var currentUrl = seriesPage?.first ?: targetUrl
+            var html = seriesPage?.second.orEmpty()
             var doc = Jsoup.parse(html, BASE_URL)
 
             // Falls der übergebene Slug eine Episoden-URL war und /series/<slug>/ auf die Episode oder 404 zeigt
             if (doc.selectFirst("h1.entry-title") == null && doc.select(".eplister ul li a").isEmpty()) {
                 val altUrl = "$BASE_URL/$cleanSlug/"
-                val fallback = runCatching { HttpClient.getHtml(altUrl, "$BASE_URL/") }.getOrNull()
+                val episodePage = catchingUnlessCancelled { HttpClient.getHtml(altUrl, "$BASE_URL/", requireSuccess = true) }
+                // Gibt es beide Seiten nicht, ist der Titel weg (oder die Quelle ausgefallen): nicht als leere Serie zeigen
+                val fallback = if (seriesPage == null) episodePage.getOrThrow() else episodePage.getOrNull()
                 if (fallback != null) {
                     currentUrl = fallback.first
                     html = fallback.second
@@ -216,7 +227,7 @@ object KissAsianScraper {
             )?.attr("href")?.trim()
             if (!parentSeriesHref.isNullOrBlank() && doc.select(".bixbox.bxcl.epcheck .eplister ul li a").isEmpty()) {
                 val seriesUrl = if (parentSeriesHref.startsWith("http")) parentSeriesHref else "$BASE_URL$parentSeriesHref"
-                val parentResp = runCatching { HttpClient.getHtml(seriesUrl, currentUrl) }.getOrNull()
+                val parentResp = catchingUnlessCancelled { HttpClient.getHtml(seriesUrl, currentUrl, requireSuccess = true) }.getOrNull()
                 if (parentResp != null) {
                     currentUrl = parentResp.first
                     html = parentResp.second
@@ -347,7 +358,7 @@ object KissAsianScraper {
             "$BASE_URL/${rawPath.trimStart('/')}"
         }
 
-        val (resolvedEpisodeUrl, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/")
+        val (resolvedEpisodeUrl, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/", requireSuccess = true)
         val doc = Jsoup.parse(html, BASE_URL)
 
         val mirrorValues = doc.select("select.mirror option[value]")
@@ -449,9 +460,7 @@ object KissAsianScraper {
 
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
         val searchUrl = "$BASE_URL/?s=$encoded"
-        val (_, html) = HttpClient.getHtml(searchUrl, "$BASE_URL/")
-        val doc = Jsoup.parse(html, BASE_URL)
-        val rawCards = parseSeriesCards(doc)
+        val rawCards = emptyOn404 { fetchCards(searchUrl) }
         val ranked = TitleSearch.filterAndRank(rawCards, trimmed)
         (if (ranked.isNotEmpty()) ranked else rawCards).take(40)
     }

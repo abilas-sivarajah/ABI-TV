@@ -32,8 +32,11 @@ interface CastHost {
     val deviceModel: String
     val castStatus: StateFlow<CastStatus>
 
-    fun handlePlayCommand(cmd: PlayCommand)
-    fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>)
+    /** Gibt false zurück, wenn das Gerät den Titel gerade nicht zeigen kann (z. B. ABI TV nicht im Vordergrund). */
+    fun handlePlayCommand(cmd: PlayCommand): Boolean
+
+    /** Wie [handlePlayCommand], für einen Live-Sender. */
+    fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>): Boolean
 
     /** Gibt false zurück, wenn gerade kein Player läuft. */
     fun handleControlCommand(action: String, arg: Long = 0L): Boolean

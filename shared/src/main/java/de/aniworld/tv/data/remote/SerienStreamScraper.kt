@@ -10,11 +10,13 @@ import de.aniworld.tv.data.model.SeasonLink
 import de.aniworld.tv.data.model.SerienStreamRef
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import java.io.IOException
 
 /**
  * Vollständiger Scraper für https://serienstream.to (S.to)
@@ -34,7 +36,9 @@ object SerienStreamScraper {
     private var cachedAtoZSeries: List<AnimeCard>? = null
     @Volatile
     private var atoZFailedAt = 0L
-    private const val ATOZ_RETRY_DELAY_MS = 30_000L
+    @Volatile
+    private var atoZError: Throwable? = null
+    private const val ATOZ_RETRY_DELAY_MS = 10_000L
 
     val CATEGORIES: List<Pair<String, String>> = listOf(
         "/beliebte-serien" to "🔥 Beliebte Serien",
@@ -61,19 +65,11 @@ object SerienStreamScraper {
         val sections = mutableListOf<CatalogSection>()
 
         // Reihen parallel laden, sonst wartet die Übersicht auf fünf Seitenaufrufe hintereinander
-        fun loadSto(path: String) = async { runCatching { fetchStoOnlyCategory(path) }.getOrDefault(emptyList()) }
-
-        val popularJob = loadSto("/beliebte-serien")
-        val actionJob = loadSto("/genre/action")
-        val scifiJob = loadSto("/genre/science-fiction")
-        val dramaJob = loadSto("/genre/drama")
-        val krimiJob = loadSto("/genre/krimi")
-
-        val popular = popularJob.await()
-        val action = actionJob.await()
-        val scifi = scifiJob.await()
-        val drama = dramaJob.await()
-        val krimi = krimiJob.await()
+        val (popular, action, scifi, drama, krimi) = listOf(
+            "/beliebte-serien", "/genre/action", "/genre/science-fiction", "/genre/drama", "/genre/krimi"
+        ).map { path -> async { catchingUnlessCancelled { fetchStoOnlyCategory(path) } } }
+            .awaitAll()
+            .orThrowIfNothingLoaded()
 
         if (popular.isNotEmpty()) {
             sections.add(CatalogSection("sto_popular", "🔥 Beliebte Serien (S.to)", popular.take(24)))
@@ -110,9 +106,10 @@ object SerienStreamScraper {
             return@withContext fetchStoOnlyCategory(categoryPath, page)
         }
 
-        val stoJob = async { runCatching { fetchStoOnlyCategory(categoryPath, page) }.getOrDefault(emptyList()) }
-        val kissJob = async { runCatching { KissAsianScraper.fetchCategory(matchingKissPath, page) }.getOrDefault(emptyList()) }
-        interleaveCards(stoJob.await(), kissJob.await())
+        val stoJob = async { catchingUnlessCancelled { fetchStoOnlyCategory(categoryPath, page) } }
+        val kissJob = async { catchingUnlessCancelled { KissAsianScraper.fetchCategory(matchingKissPath, page) } }
+        val (sto, kiss) = listOf(stoJob.await(), kissJob.await()).orThrowIfNothingLoaded()
+        interleaveCards(sto, kiss)
     }
 
     private suspend fun fetchStoOnlyCategory(categoryPath: String, page: Int = 1): List<AnimeCard> {
@@ -361,7 +358,7 @@ object SerienStreamScraper {
         }
 
         val fullUrl = if (realPath.startsWith("http")) realPath else "$BASE_URL$realPath"
-        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/")
+        val (_, html) = HttpClient.getHtml(fullUrl, "$BASE_URL/", requireSuccess = true)
         val doc = Jsoup.parse(html, BASE_URL)
 
         val buttons = doc.select(".link-wrapper button.link-box")
@@ -398,13 +395,12 @@ object SerienStreamScraper {
         if (trimmed.length < 2) return@withContext emptyList()
 
         val stoDeferred = async {
-            runCatching { TitleSearch.filterAndRank(loadAtoZSeries(), query).take(40) }.getOrDefault(emptyList())
+            catchingUnlessCancelled { TitleSearch.filterAndRank(loadAtoZSeries(), query).take(40) }
         }
         val kissDeferred = async {
-            runCatching { KissAsianScraper.searchSeries(query) }.getOrDefault(emptyList())
+            catchingUnlessCancelled { KissAsianScraper.searchSeries(query) }
         }
-        val stoResults = stoDeferred.await()
-        val kissResults = kissDeferred.await()
+        val (stoResults, kissResults) = listOf(stoDeferred.await(), kissDeferred.await()).orThrowIfNothingLoaded()
         val combined = interleaveCards(stoResults, kissResults)
         TitleSearch.filterAndRank(combined, query)
             .ifEmpty { combined }
@@ -415,10 +411,10 @@ object SerienStreamScraper {
     private suspend fun loadAtoZSeries(): List<AnimeCard> = atoZMutex.withLock {
         cachedAtoZSeries?.let { return@withLock it }
         // Nach einem Fehlschlag nicht bei jedem Tastendruck die komplette Liste neu anfragen
-        if (System.currentTimeMillis() - atoZFailedAt < ATOZ_RETRY_DELAY_MS) return@withLock emptyList()
+        atoZError?.let { if (System.currentTimeMillis() - atoZFailedAt < ATOZ_RETRY_DELAY_MS) throw it }
 
-        val items = runCatching {
-            val (_, html) = HttpClient.getHtml("$BASE_URL/serien", "$BASE_URL/")
+        val loaded = catchingUnlessCancelled {
+            val (_, html) = HttpClient.getHtml("$BASE_URL/serien", "$BASE_URL/", requireSuccess = true)
             val doc = Jsoup.parse(html, BASE_URL)
             val seen = HashSet<String>()
             doc.select("li.series-item").mapNotNull { li ->
@@ -432,14 +428,14 @@ object SerienStreamScraper {
                     coverUrl = "",
                     genreOrSubtitle = "Serie • S.to"
                 )
-            }
-        }.getOrDefault(emptyList())
-
-        if (items.isEmpty()) {
+            }.ifEmpty { throw IOException("Serienliste von S.to ist leer") }
+        }.onFailure {
+            atoZError = it
             atoZFailedAt = System.currentTimeMillis()
-        } else {
-            cachedAtoZSeries = items
         }
-        items
+        loaded.getOrThrow().also {
+            cachedAtoZSeries = it
+            atoZError = null
+        }
     }
 }

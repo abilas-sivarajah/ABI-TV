@@ -94,16 +94,24 @@ object PcCastManager : CastHost {
         _castStatus.value = CastStatus()
     }
 
-    override fun handlePlayCommand(cmd: PlayCommand) {
-        scope.launch(Dispatchers.Main) {
-            onPlayCommand?.invoke(cmd) ?: AppLog.w(TAG, "Play-Befehl ignoriert: Oberfläche noch nicht bereit")
+    override fun handlePlayCommand(cmd: PlayCommand): Boolean {
+        val play = onPlayCommand
+        if (play == null) {
+            AppLog.w(TAG, "Play-Befehl abgelehnt: Oberfläche noch nicht bereit")
+            return false
         }
+        scope.launch(Dispatchers.Main) { play(cmd) }
+        return true
     }
 
-    override fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>) {
-        scope.launch(Dispatchers.Main) {
-            onLiveCommand?.invoke(channelName, streamUrl, logoUrl, headers)
+    override fun handleLiveCommand(channelName: String, streamUrl: String, logoUrl: String, headers: Map<String, String>): Boolean {
+        val play = onLiveCommand
+        if (play == null) {
+            AppLog.w(TAG, "Live-Sender abgelehnt: Oberfläche noch nicht bereit")
+            return false
         }
+        scope.launch(Dispatchers.Main) { play(channelName, streamUrl, logoUrl, headers) }
+        return true
     }
 
     override fun handleControlCommand(action: String, arg: Long): Boolean {

@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Forward10
@@ -61,6 +62,7 @@ import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
@@ -129,6 +131,7 @@ import de.aniworld.tv.data.model.HosterLink
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.ResolvedStream
 import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.model.nextAfter
 import de.aniworld.tv.data.remote.AniWorldScraper
 import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
@@ -138,7 +141,9 @@ import de.aniworld.tv.data.remote.HttpClient
 import de.aniworld.tv.data.remote.LiveTvRepository
 import de.aniworld.tv.data.remote.LiveTvTree
 import de.aniworld.tv.data.remote.StreamResolver
+import de.aniworld.tv.data.remote.TitlePreview
 import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import de.aniworld.tv.ui.components.LanguageBadge
 import de.aniworld.tv.ui.components.TvFocusableButton
 import de.aniworld.tv.ui.components.TvPairingOverlay
@@ -170,6 +175,10 @@ class PlayerActivity : ComponentActivity() {
     private var currentEpisode by mutableStateOf<EpisodeItem?>(null)
     private var availableHosters by mutableStateOf<List<HosterLink>>(emptyList())
     private var activeHoster by mutableStateOf<HosterLink?>(null)
+    /**
+     * Gewünschte Sprache; ändert sich nur, wenn jemand sie auswählt. Gibt es die Folge darin nicht, läuft eine andere
+     * ([activeHoster]) – die nächste Folge versucht es trotzdem wieder mit der gewünschten.
+     */
     private var selectedLangKey by mutableStateOf(LanguageOption.GER_DUB.langKey)
     private val failedHosterPaths = mutableSetOf<String>()
 
@@ -234,6 +243,48 @@ class PlayerActivity : ComponentActivity() {
     private var channelOptions by mutableStateOf<LiveTvChannel?>(null)
     private var channelOptionsIndex by mutableIntStateOf(0)
 
+    /** Befehle der Handy-Fernbedienung an diesen Player. */
+    private val remoteControl: (String, Long) -> Unit = { action, arg ->
+        when (action.lowercase()) {
+            "play" -> exoPlayer?.play()
+            "pause" -> exoPlayer?.pause()
+            "toggle" -> togglePause()
+            "seek" -> if (arg >= 0) exoPlayer?.seekTo(arg)
+            "seek_by" -> seekBy(arg)
+        }
+        keepControlsAlive()
+    }
+
+    /** Neuer Titel vom Handy, während der Player schon läuft. */
+    private val remotePlay: (PlayCommand) -> Unit = { cmd ->
+        val ep = EpisodeItem(
+            number = cmd.episodeNumber,
+            seasonLabel = cmd.seasonLabel,
+            path = cmd.episodePath,
+            titleDe = cmd.titleDe.ifBlank { "Folge ${cmd.episodeNumber}" },
+            titleEn = "",
+            languages = listOfNotNull(LanguageOption.fromKey(cmd.preferredLangKey))
+        )
+        leaveCurrentTitle(cmd.animeSlug)
+        animeSlug = cmd.animeSlug
+        animeTitle = cmd.animeTitle
+        coverUrl = cmd.coverUrl
+        selectedLangKey = cmd.preferredLangKey
+        seasonEpisodes = arrayListOf(ep)
+        loadEpisodeAndPlay(ep)
+    }
+
+    /**
+     * Startet beim Beenden schon der nächste Player, hat der sich bereits angemeldet: Dann bleiben seine Befehle und
+     * sein Status stehen (onDestroy des alten läuft erst danach).
+     */
+    private fun detachRemote() {
+        if (TvCastManager.activePlayerControl !== remoteControl) return
+        TvCastManager.activePlayerControl = null
+        TvCastManager.activePlayerPlayCommand = null
+        TvCastManager.resetPlaybackStatus()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enterFullscreen()
@@ -241,36 +292,8 @@ class PlayerActivity : ComponentActivity() {
 
         handleIntent(intent)
 
-        // Smartphone-Fernbedienungs-Befehle entgegennehmen
-        TvCastManager.activePlayerControl = { action, arg ->
-            when (action.lowercase()) {
-                "play" -> exoPlayer?.play()
-                "pause" -> exoPlayer?.pause()
-                "toggle" -> togglePause()
-                "seek" -> if (arg >= 0) exoPlayer?.seekTo(arg)
-                "seek_by" -> seekBy(arg)
-            }
-            keepControlsAlive()
-        }
-
-        // Direkte Uebergabe bei Cast vom Smartphone während der Player bereits laeuft
-        TvCastManager.activePlayerPlayCommand = { cmd ->
-            val ep = EpisodeItem(
-                number = cmd.episodeNumber,
-                seasonLabel = cmd.seasonLabel,
-                path = cmd.episodePath,
-                titleDe = cmd.titleDe.ifBlank { "Folge ${cmd.episodeNumber}" },
-                titleEn = "",
-                languages = listOfNotNull(LanguageOption.fromKey(cmd.preferredLangKey))
-            )
-            leaveCurrentTitle(cmd.animeSlug)
-            animeSlug = cmd.animeSlug
-            animeTitle = cmd.animeTitle
-            coverUrl = cmd.coverUrl
-            selectedLangKey = cmd.preferredLangKey
-            seasonEpisodes = arrayListOf(ep)
-            loadEpisodeAndPlay(ep)
-        }
+        TvCastManager.activePlayerControl = remoteControl
+        TvCastManager.activePlayerPlayCommand = remotePlay
 
         setContent {
             AniWorldTvTheme {
@@ -310,7 +333,8 @@ class PlayerActivity : ComponentActivity() {
 
         if (live && !directUrl.isNullOrBlank()) {
             channelFolderId = intent.getStringExtra(EXTRA_FOLDER_ID)
-            channelMenuNode = null
+            closeChannelMenu()
+            sidePanel = null
             resolveJob?.cancel()
             isDirectVod = LiveTvTree.isVod(directUrl)
             isLiveStream = !isDirectVod
@@ -371,7 +395,7 @@ class PlayerActivity : ComponentActivity() {
                     playWhenReady = p.playWhenReady
                     checkLiveStall(p)
 
-                    currentEpisode?.let { currentEp ->
+                    currentEpisode?.takeIf { TvCastManager.activePlayerControl === remoteControl }?.let { currentEp ->
                         TvCastManager.updatePlaybackStatus(
                             // Beim Puffern weiter "läuft" melden, sonst zeigt das Handy "Abspielen"
                             isPlaying = p.playWhenReady && p.playbackState != Player.STATE_ENDED,
@@ -701,12 +725,14 @@ class PlayerActivity : ComponentActivity() {
     private fun PlayerBottomBar(nextEpisode: EpisodeItem?, nextSeason: SeasonLink?) {
         val hasEpisodes = !isLiveStream && (seasonEpisodes.size > 1 || seasons.size > 1)
         val playFocus = remember { FocusRequester() }
+        val channelsFocus = remember { FocusRequester() }
+        val hasChannels = isLiveStream && channelFolderId != null
         val episodesFocus = remember { FocusRequester() }
         val languageFocus = remember { FocusRequester() }
-        // Beim Einblenden steht der Fokus auf Play/Pause
+        // Beim Einblenden steht der Fokus auf Play/Pause, bei Live TV auf der Senderwahl
         LaunchedEffect(Unit) {
             delay(60)
-            runCatching { playFocus.requestFocus() }
+            runCatching { (if (hasChannels) channelsFocus else playFocus).requestFocus() }
         }
         // Nach dem Schließen einer Seitenleiste zurück auf den Knopf, der sie geöffnet hat
         var lastPanel by remember { mutableStateOf<PlayerPanel?>(null) }
@@ -840,6 +866,14 @@ class PlayerActivity : ComponentActivity() {
                         PlayerIconButton(icon = Icons.Filled.Forward10, label = "+10 s", onClick = { seekBy(10_000L); keepControlsAlive() })
                     } else {
                         PlayerIconButton(icon = Icons.Filled.Refresh, label = "Neu verbinden", onClick = { reconnectLive(); keepControlsAlive() })
+                        if (hasChannels) {
+                            PlayerIconButton(
+                                icon = Icons.AutoMirrored.Filled.List,
+                                label = "Sender",
+                                modifier = Modifier.focusRequester(channelsFocus),
+                                onClick = { if (!openChannelMenu()) keepControlsAlive() }
+                            )
+                        }
                     }
                 }
 
@@ -974,9 +1008,19 @@ class PlayerActivity : ComponentActivity() {
         var viewEpisodes by remember { mutableStateOf<List<EpisodeItem>>(seasonEpisodes) }
         var choosingSeason by remember { mutableStateOf(false) }
         var loading by remember { mutableStateOf(false) }
+        var loadFailed by remember { mutableStateOf(false) }
+        var loadJob by remember { mutableStateOf<Job?>(null) }
         val listState = rememberLazyListState()
         val itemFocus = remember { FocusRequester() }
         var focusTarget by remember { mutableStateOf(currentPath) }
+
+        // Aus "Weiterschauen" kommen Staffeln und Folgen erst dazu, wenn die Leiste schon offen sein kann
+        LaunchedEffect(seasonEpisodes, currentSeason) {
+            if (!loading && (viewSeason == null || viewSeason == currentSeason)) {
+                viewSeason = currentSeason
+                viewEpisodes = seasonEpisodes
+            }
+        }
 
         fun seasonLabel(season: SeasonLink?): String = when {
             season == null -> "Folgen"
@@ -985,6 +1029,10 @@ class PlayerActivity : ComponentActivity() {
         }
 
         fun showSeason(season: SeasonLink) {
+            // Die vorher gewählte Staffel darf nicht später noch über diese geschrieben werden
+            loadJob?.cancel()
+            loading = false
+            loadFailed = false
             choosingSeason = false
             viewSeason = season
             if (season == currentSeason) {
@@ -992,9 +1040,10 @@ class PlayerActivity : ComponentActivity() {
                 focusTarget = currentPath
                 return
             }
-            scope.launch {
-                loading = true
+            loading = true
+            loadJob = scope.launch {
                 viewEpisodes = catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+                loadFailed = viewEpisodes.isEmpty()
                 loading = false
                 focusTarget = viewEpisodes.firstOrNull()?.path
             }
@@ -1083,6 +1132,22 @@ class PlayerActivity : ComponentActivity() {
 
                 loading -> Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = AccentCyan)
+                }
+
+                loadFailed -> Column {
+                    Text(
+                        text = "Diese Staffel lässt sich gerade nicht laden.",
+                        color = TextSecondary,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                    PanelRow(
+                        selected = false,
+                        modifier = Modifier.focusRequester(itemFocus),
+                        onClick = { viewSeason?.let { showSeason(it) } }
+                    ) {
+                        Text(text = "Erneut versuchen", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
 
                 else -> LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1196,24 +1261,48 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun selectLanguage(language: LanguageOption) {
         LocalStorage.preferredLanguage = language
+        selectedLangKey = language.langKey
         val ep = currentEpisode ?: return
-        if (activeHoster?.language == language) return
+        if (activeHoster?.language == language) {
+            // Zurück zur laufenden Sprache, während noch nach einer anderen gesucht wird
+            if (isResolving && isStreamUsable) {
+                resolveJob?.cancel()
+                isResolving = false
+            }
+            return
+        }
         val candidates = availableHosters.filter { it.language == language }
         if (candidates.isEmpty()) return
         persistCurrentProgress()
         currentPositionMs = exoPlayer?.currentPosition ?: currentPositionMs
         resolveJob?.cancel()
-        selectedLangKey = language.langKey
         failedHosterPaths.removeAll(candidates.map { it.redirectPath }.toSet())
         isResolving = true
         errorMessage = null
         statusMessage = "Starte …"
         resolveJob = lifecycleScope.launch {
             if (!playFirstWorkingHoster(ep, candidates)) {
-                isResolving = false
-                errorMessage = "In dieser Sprache lässt sich die Folge gerade nicht abspielen."
+                switchFailed("In dieser Sprache lässt sich die Folge gerade nicht abspielen.")
             }
         }
+    }
+
+    /** Ist noch ein Stream da, der weiterlaufen kann? */
+    private val isStreamUsable: Boolean
+        get() = exoPlayer?.let { it.playerError == null && it.playbackState != Player.STATE_IDLE } == true
+
+    /**
+     * Umschalten (Sprache, nächste Staffel) hat nicht geklappt: Der bisherige Stream läuft weiter, dazu nur ein kurzer
+     * Hinweis. Die Fehlerkarte läge sonst über dem Bild, während der Ton weiterläuft.
+     */
+    private fun switchFailed(message: String) {
+        isResolving = false
+        if (!isStreamUsable) {
+            errorMessage = message
+            return
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (exoPlayer?.playbackState == Player.STATE_ENDED) stopAtEnd()
     }
 
     private fun loadSeasonsIfNeeded() {
@@ -1230,23 +1319,33 @@ class PlayerActivity : ComponentActivity() {
             titleDescription = ""
         }
         lifecycleScope.launch {
-            val detail = catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
-            if (animeSlug != slug) return@launch
-            if (needSeasons) {
-                seasons = detail.seasons
-                titleDescription = detail.description
+            var loaded: AnimeDetail? = null
+            // Ein kurzer Aussetzer soll nicht den ganzen Titel über Folgenliste und "Nächste Folge" kosten
+            for (waitMs in TitlePreview.START_RETRY_DELAYS_MS) {
+                delay(waitMs)
+                if (animeSlug != slug) return@launch
+                val detail = loaded ?: catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: continue
+                loaded = detail
+                if (animeSlug != slug) return@launch
+                if (needSeasons) {
+                    seasons = detail.seasons
+                    titleDescription = detail.description
+                }
+                val episode = currentEpisode ?: return@launch
+                if (!needsSeasonEpisodes()) return@launch
+                val episodes = if (detail.episodes.any { it.path == episode.path }) {
+                    detail.episodes
+                } else {
+                    val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
+                    catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrNull() ?: continue
+                }
+                if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
+                    seasonEpisodes = ArrayList(episodes)
+                }
+                return@launch
             }
-            val episode = currentEpisode ?: return@launch
-            if (!needsSeasonEpisodes()) return@launch
-            val episodes = if (detail.episodes.any { it.path == episode.path }) {
-                detail.episodes
-            } else {
-                val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
-                catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
-            }
-            if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
-                seasonEpisodes = ArrayList(episodes)
-            }
+            // Mit der nächsten Folge erneut versuchen
+            if (loaded == null && needSeasons && seasonsLoadedFor == slug) seasonsLoadedFor = ""
         }
     }
 
@@ -1261,10 +1360,7 @@ class PlayerActivity : ComponentActivity() {
         get() = currentEpisode?.seasonLabel?.let { label -> seasons.firstOrNull { it.label == label } }
 
     /** Nächste reguläre Staffel nach der laufenden (ohne "Filme"). */
-    private fun findNextSeason(): SeasonLink? {
-        val current = currentSeason ?: return null
-        return seasons.drop(seasons.indexOf(current) + 1).firstOrNull { !it.isMovies }
-    }
+    private fun findNextSeason(): SeasonLink? = currentEpisode?.let { seasons.nextAfter(it.seasonLabel) }
 
     /**
      * Erste Folge der nächsten Staffel, sobald die letzte Folge der laufenden fast zu Ende ist: Dann zeigt
@@ -1319,9 +1415,18 @@ class PlayerActivity : ComponentActivity() {
     /** Erste Folge der nächsten Staffel spielen. */
     private fun playNextSeason() {
         val next = findNextSeason() ?: return
-        lifecycleScope.launch {
+        val slug = animeSlug
+        val episodePath = currentEpisode?.path
+        // Als resolveJob: Wird inzwischen etwas anderes gestartet, bricht das hier ab
+        resolveJob?.cancel()
+        isResolving = true
+        statusMessage = "Lade nächste Staffel …"
+        resolveJob = lifecycleScope.launch {
             val episodes = episodesOfNextSeason(next)
-            episodes.firstOrNull()?.let { playEpisodeOf(it, episodes) }
+            if (animeSlug != slug || currentEpisode?.path != episodePath) return@launch
+            val first = episodes.firstOrNull()
+            // playEpisodeOf ersetzt diesen Job; danach darf hier nichts mehr kommen
+            if (first != null) playEpisodeOf(first, episodes) else switchFailed("Die nächste Staffel lässt sich gerade nicht laden.")
         }
     }
 
@@ -1448,7 +1553,7 @@ class PlayerActivity : ComponentActivity() {
         loadSeasonsIfNeeded()
 
         resolveJob = lifecycleScope.launch {
-            val hosters = catchingUnlessCancelled {
+            val loaded = catchingUnlessCancelled {
                 when {
                     // Nur das eindeutige Präfix: AniWorld-Pfade (/anime/stream/...) enthalten ebenfalls "/stream/"
                     FilmpalastScraper.isFilmpalastEpisodePath(episode.path) -> {
@@ -1467,12 +1572,12 @@ class PlayerActivity : ComponentActivity() {
                         AniWorldScraper.fetchEpisodeHosters(episode.path)
                     }
                 }
-            }.getOrDefault(emptyList())
-            ensureActive()
+            }
+            val hosters = loaded.getOrDefault(emptyList())
 
             if (hosters.isEmpty()) {
                 isResolving = false
-                errorMessage = "Keine Streams für diese Episode gefunden."
+                errorMessage = loaded.exceptionOrNull()?.let { loadErrorMessage(it) } ?: "Keine Streams für diese Episode gefunden."
                 return@launch
             }
 
@@ -1503,7 +1608,6 @@ class PlayerActivity : ComponentActivity() {
             currentCoroutineContext().ensureActive()
             if (resolved != null) {
                 activeHoster = candidate
-                selectedLangKey = candidate.langKey
                 isResolving = false
                 startExoPlayer(episode, resolved)
                 return true
@@ -1518,7 +1622,14 @@ class PlayerActivity : ComponentActivity() {
         val ep = currentEpisode ?: return
         val remaining = availableHosters
             .filter { it.redirectPath !in failedHosterPaths }
-            .sortedWith(compareBy<HosterLink> { if (it.langKey == selectedLangKey) 0 else 1 })
+            .sortedBy {
+                when (it.langKey) {
+                    selectedLangKey -> 0
+                    // Sonst bei der Sprache bleiben, die gerade läuft
+                    activeHoster?.langKey -> 1
+                    else -> 2
+                }
+            }
         if (remaining.isEmpty()) {
             isResolving = false
             errorMessage = "Wiedergabe abgebrochen (${error.errorCodeName}). Bitte erneut versuchen."
@@ -1692,7 +1803,12 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun leaveCurrentTitle(newSlug: String) {
         // "Weiterschauen" kennt pro Serie nur eine Stelle – bei derselben Serie gilt die gerade vom Handy geschickte
-        if (newSlug.isBlank() || newSlug != animeSlug) persistCurrentProgress()
+        if (newSlug.isBlank() || newSlug != animeSlug) {
+            persistCurrentProgress()
+            // Gehört zum alten Titel; bei HD-Filme heißt die Staffel in jeder Serie gleich ("2") und passte sonst auch hier
+            upcomingSeason = null
+            upcomingEpisodes = emptyList()
+        }
         currentEpisode = null
     }
 
@@ -1733,9 +1849,10 @@ class PlayerActivity : ComponentActivity() {
             handleChannelMenuEvent(event, menu)
             return true
         }
-        // Live-Sender aus Live TV: OK öffnet die Senderwahl des Ordners (wie die OK-Taste am Fernseher)
+        // Live-Sender aus Live TV: OK öffnet die Senderwahl des Ordners (wie die OK-Taste am Fernseher). Sind die
+        // Leisten zu sehen, gehört OK dem gewählten Knopf (Sender, Pause, Neu verbinden)
         if (event.action == KeyEvent.ACTION_DOWN && isLiveStream && channelFolderId != null &&
-            errorMessage == null && sidePanel == null &&
+            errorMessage == null && sidePanel == null && !controlsVisible &&
             (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER)
         ) {
             if (openChannelMenu()) return true
@@ -1880,7 +1997,7 @@ class PlayerActivity : ComponentActivity() {
     private fun runChannelOption(channel: LiveTvChannel, node: LiveTvNode) {
         channelOptions = null
         if (channelOptionsIndex == 0) {
-            channelMenuNode = null
+            closeChannelMenu()
             channelFolderId = node.id
             startChannelFromMenu(channel, node)
         } else {
@@ -1889,6 +2006,13 @@ class PlayerActivity : ComponentActivity() {
             channelMenuIndex = channelMenuItems(node).indexOfFirst { (it as? LiveTvChannel)?.streamUrl == channel.streamUrl }
                 .coerceAtLeast(0)
         }
+    }
+
+    /** Schließt die Senderwahl samt Optionen; blieben die stehen, wären sie beim nächsten Öffnen für den falschen Sender offen. */
+    private fun closeChannelMenu() {
+        channelMenuNode = null
+        channelOptions = null
+        menuCenterDown = false
     }
 
     private fun openChannelMenu(): Boolean {
@@ -1919,7 +2043,7 @@ class PlayerActivity : ComponentActivity() {
                         channelMenuIndex = 0
                     }
                     is LiveTvChannel -> {
-                        channelMenuNode = null
+                        closeChannelMenu()
                         channelFolderId = node.id
                         startChannelFromMenu(item, node)
                     }
@@ -1932,7 +2056,7 @@ class PlayerActivity : ComponentActivity() {
                 channelMenuNode = parent
                 channelMenuIndex = channelMenuItems(parent).indexOfFirst { (it as? LiveTvNode)?.id == node.id }.coerceAtLeast(0)
             }
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> channelMenuNode = null
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> closeChannelMenu()
         }
     }
 
@@ -1970,7 +2094,7 @@ class PlayerActivity : ComponentActivity() {
         // Ohne Eingabe nach einer Weile wieder schließen
         LaunchedEffect(channelMenuLastInput) {
             delay(CHANNEL_MENU_HIDE_MS)
-            if (System.currentTimeMillis() - channelMenuLastInput >= CHANNEL_MENU_HIDE_MS) channelMenuNode = null
+            if (System.currentTimeMillis() - channelMenuLastInput >= CHANNEL_MENU_HIDE_MS) closeChannelMenu()
         }
         Box(
             modifier = Modifier
@@ -2108,6 +2232,8 @@ class PlayerActivity : ComponentActivity() {
         super.onPause()
         persistCurrentProgress()
         exoPlayer?.pause()
+        // Ab jetzt würde ein Titel vom Handy in diesem Player verloren gehen
+        if (isFinishing) detachRemote()
     }
 
     override fun onStart() {
@@ -2138,9 +2264,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        TvCastManager.activePlayerControl = null
-        TvCastManager.activePlayerPlayCommand = null
-        TvCastManager.resetPlaybackStatus()
+        detachRemote()
         resolveJob?.cancel()
         releasePlayer()
     }

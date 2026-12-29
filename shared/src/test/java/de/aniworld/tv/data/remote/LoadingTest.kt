@@ -14,6 +14,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -38,6 +39,18 @@ class LoadingTest {
         val timedOut = catchingUnlessCancelled { withTimeout(20) { delay(5_000) } }
         assertTrue(timedOut.exceptionOrNull() is TimeoutCancellationException)
         assertEquals(1, catchingUnlessCancelled { 1 }.getOrNull())
+    }
+
+    @Test
+    fun ausfaelleSehenNichtWieLeereListenAus() {
+        assertEquals(emptyList(), emptyOn404<Int> { throw HttpStatusException(404, "https://x") })
+        assertEquals(503, assertFailsWith<HttpStatusException> { emptyOn404<Int> { throw HttpStatusException(503, "https://x") } }.code)
+
+        val offline = Result.failure<List<Int>>(IOException("offline"))
+        // Eine Quelle reicht; ohne Treffer und mit einem Ausfall ist "nichts gefunden" aber nicht sicher
+        assertEquals(listOf(listOf(1), emptyList()), listOf(Result.success(listOf(1)), offline).orThrowIfNothingLoaded())
+        assertEquals(listOf(emptyList(), emptyList()), listOf(Result.success(emptyList<Int>()), Result.success(emptyList())).orThrowIfNothingLoaded())
+        assertFailsWith<IOException> { listOf(Result.success(emptyList()), offline).orThrowIfNothingLoaded() }
     }
 
     @Test

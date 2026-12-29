@@ -16,6 +16,7 @@ import de.aniworld.tv.data.model.HosterLink
 import de.aniworld.tv.data.model.LanguageOption
 import de.aniworld.tv.data.model.ResolvedStream
 import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.model.nextAfter
 import de.aniworld.tv.data.remote.AniWorldScraper
 import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
@@ -24,7 +25,9 @@ import de.aniworld.tv.data.remote.KissAsianScraper
 import de.aniworld.tv.data.remote.LiveTvRepository
 import de.aniworld.tv.data.remote.SerienStreamScraper
 import de.aniworld.tv.data.remote.StreamResolver
+import de.aniworld.tv.data.remote.TitlePreview
 import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import de.aniworld.tv.platform.AppLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +86,10 @@ class PlayerController(private val scope: CoroutineScope) {
         private set
     var activeHoster by mutableStateOf<HosterLink?>(null)
         private set
+    /**
+     * Gewünschte Sprache; ändert sich nur, wenn jemand sie auswählt. Gibt es die Folge darin nicht, läuft eine andere
+     * ([activeHoster]) – die nächste Folge versucht es trotzdem wieder mit der gewünschten.
+     */
     private var selectedLangKey = LanguageOption.GER_DUB.langKey
     private val failedHosterPaths = mutableSetOf<String>()
 
@@ -106,6 +113,10 @@ class PlayerController(private val scope: CoroutineScope) {
         private set
     var errorMessage by mutableStateOf<String?>(null)
         private set
+    /** Kurzer Hinweis in der Leiste, während der bisherige Stream weiterläuft. */
+    var notice by mutableStateOf<String?>(null)
+        private set
+    private var noticeJob: Job? = null
 
     var isBuffering by mutableStateOf(false)
         private set
@@ -121,6 +132,20 @@ class PlayerController(private val scope: CoroutineScope) {
     private var resolveJob: Job? = null
     private var startWatchdog: Job? = null
     private var pendingSeekMs = 0L
+    /** Hat der jetzige Stream schon ein Bild gezeigt? */
+    private var hasPicture = false
+
+    /**
+     * Zählt mit jedem neuen Stream hoch. VLC meldet Ereignisse auf eigenen Threads, sie kommen erst danach im
+     * UI-Thread an: Was noch vom vorigen Stream stammt, wird verworfen – sonst stünde dessen Zeit wieder in
+     * [currentPositionMs], und die neue Folge begänne an der Stelle der alten.
+     */
+    @Volatile
+    private var streamEpoch = 0
+
+    @Volatile
+    private var released = false
+    private val nativeLock = Any()
 
     /** Fläche, in die VLC das Bild zeichnet (wird per SwingPanel eingebettet). */
     val videoCanvas = Canvas().apply {
@@ -165,6 +190,31 @@ class PlayerController(private val scope: CoroutineScope) {
 
     val vlcAvailable: Boolean get() = mediaPlayer != null
 
+    /** VLC-Player für den UI-Thread; nach [release] null, denn ein Aufruf darauf würde die ganze App beenden. */
+    private val player: EmbeddedMediaPlayer? get() = mediaPlayer.takeUnless { released }
+
+    /** Aufruf an VLC von einem anderen Thread: [release] wartet, bis er fertig ist; danach gibt es nur noch [fallback]. */
+    private fun <T> onNative(fallback: T, block: (EmbeddedMediaPlayer) -> T): T = synchronized(nativeLock) {
+        val mp = player ?: return fallback
+        runCatching { block(mp) }.getOrDefault(fallback)
+    }
+
+    /** Laufenden Stream anhalten und alles vergessen, was er noch meldet. */
+    private fun stopCurrentStream() {
+        player?.controls()?.stop()
+        streamEpoch++
+        hasPicture = false
+        isPlaying = false
+        isBuffering = false
+    }
+
+    /** Vor jedem neuen Anlauf: Die Überwachung des vorigen Starts darf den neuen nicht abbrechen. */
+    private fun cancelPendingStart() {
+        resolveJob?.cancel()
+        startWatchdog?.cancel()
+        isStarting = false
+    }
+
     // ------------------- Steuerung -------------------
 
     fun handle(request: PlayRequest) {
@@ -179,10 +229,15 @@ class PlayerController(private val scope: CoroutineScope) {
             is PlayRequest.Live -> {
                 // Läuft gerade eine Folge (z. B. per Handy umgeschaltet), deren Fortschritt vorher sichern
                 leaveCurrentTitle("")
-                resolveJob?.cancel()
+                cancelPendingStart()
+                stopCurrentStream()
                 isLiveStream = !request.isVod
                 isDirectVod = request.isVod
+                // Kein Titel aus den Katalogen: Staffeln und Folgen des vorigen Titels gelten nicht mehr
                 animeSlug = ""
+                seasons = emptyList()
+                seasonsLoadedFor = ""
+                titleDescription = ""
                 directStreamUrl = request.streamUrl
                 streamHeaders = request.headers
                 activeHoster = null
@@ -214,18 +269,17 @@ class PlayerController(private val scope: CoroutineScope) {
                 selectedLangKey = request.preferredLangKey
                 seasonEpisodes = request.seasonEpisodes
                 loadEpisodeAndPlay(request.episode)
-                loadSeasonsIfNeeded()
             }
         }
     }
 
     fun togglePause() {
-        val mp = mediaPlayer ?: return
+        val mp = player ?: return
         if (isPlaying) mp.controls().setPause(true) else mp.controls().play()
     }
 
-    fun play() = mediaPlayer?.controls()?.play()
-    fun pause() = mediaPlayer?.controls()?.setPause(true)
+    fun play() = player?.controls()?.play()
+    fun pause() = player?.controls()?.setPause(true)
 
     fun seekBy(deltaMs: Long) {
         // Live-Sender haben keine Zeitleiste: Spulen (auch vom Handy) ignorieren
@@ -235,7 +289,7 @@ class PlayerController(private val scope: CoroutineScope) {
 
     fun seekTo(positionMs: Long) {
         if (isLiveStream) return
-        val mp = mediaPlayer ?: return
+        val mp = player ?: return
         val target = positionMs.coerceAtLeast(0L).let { if (durationMs > 0) it.coerceAtMost(durationMs) else it }
         mp.controls().setTime(target)
         currentPositionMs = target
@@ -266,23 +320,50 @@ class PlayerController(private val scope: CoroutineScope) {
      */
     fun selectLanguage(language: LanguageOption) {
         LocalStorage.preferredLanguage = language
+        selectedLangKey = language.langKey
         val ep = currentEpisode ?: return
-        if (activeLanguage == language) return
+        if (activeLanguage == language) {
+            // Zurück zur laufenden Sprache, während noch nach einer anderen gesucht wird
+            if (isResolving && hasPicture) {
+                cancelPendingStart()
+                isResolving = false
+            }
+            return
+        }
         val candidates = availableHosters
             .filter { it.language == language }
             .sortedBy { if (failedRecently(it)) 1 else 0 }
         if (candidates.isEmpty()) return
         persistCurrentProgress()
-        resolveJob?.cancel()
-        selectedLangKey = language.langKey
+        cancelPendingStart()
+        // Von Hand gewählt: auch Hoster noch einmal probieren, die bei dieser Folge schon versagt haben
+        failedHosterPaths.removeAll(candidates.map { it.redirectPath }.toSet())
         isResolving = true
         errorMessage = null
         statusMessage = "Starte …"
         resolveJob = scope.launch {
             if (!playFirstWorkingHoster(ep, candidates)) {
-                isResolving = false
-                errorMessage = "In dieser Sprache lässt sich die Folge gerade nicht abspielen."
+                switchFailed("In dieser Sprache lässt sich die Folge gerade nicht abspielen.")
             }
+        }
+    }
+
+    /**
+     * Umschalten (Sprache, nächste Staffel) hat nicht geklappt: Der bisherige Stream läuft weiter, dazu nur ein kurzer
+     * Hinweis. Die Fehlerkarte läge sonst über dem Bild, während der Ton weiterläuft.
+     */
+    private fun switchFailed(message: String) {
+        isResolving = false
+        if (!hasPicture) {
+            stopCurrentStream()
+            errorMessage = message
+            return
+        }
+        notice = message
+        noticeJob?.cancel()
+        noticeJob = scope.launch {
+            delay(NOTICE_MS)
+            notice = null
         }
     }
 
@@ -293,18 +374,17 @@ class PlayerController(private val scope: CoroutineScope) {
      * ganze Programm – ohne das startete ein neuer Titel stumm, obwohl "Ton an" angezeigt wurde.
      */
     private fun applyVolume() {
-        val mp = mediaPlayer ?: return
         volumeJob?.cancel()
         // Die Tonausgabe ist beim Start oft noch nicht bereit (VLC meldet dann -1). Sobald sie da ist,
         // die angezeigte Lautstärke aktiv neu setzen – auch wenn VLC schon "100" meldet, kann Windows
         // den Ton für das Programm noch auf 0 halten. Darum kurz verstellen und zurück.
         volumeJob = scope.launch {
             repeat(25) {
-                val ready = withContext(Dispatchers.IO) { runCatching { mp.audio().volume() }.getOrDefault(-1) } >= 0
+                val ready = withContext(Dispatchers.IO) { onNative(-1) { it.audio().volume() } } >= 0
                 if (ready) {
                     val wanted = volume
                     withContext(Dispatchers.IO) {
-                        runCatching {
+                        onNative(Unit) { mp ->
                             if (wanted == 0) {
                                 mp.audio().setMute(true)
                             } else {
@@ -315,7 +395,7 @@ class PlayerController(private val scope: CoroutineScope) {
                         }
                     }
                     val (actual, muted) = withContext(Dispatchers.IO) {
-                        runCatching { mp.audio().volume() to mp.audio().isMute }.getOrDefault(-1 to false)
+                        onNative(-1 to false) { it.audio().volume() to it.audio().isMute }
                     }
                     AppLog.i(TAG, "Lautstärke gesetzt: gewünscht $wanted, VLC $actual${if (muted) " (stumm)" else ""}")
                     return@launch
@@ -329,7 +409,7 @@ class PlayerController(private val scope: CoroutineScope) {
 
     /** Ton aus/an (Lautstärke-Symbol im Player). Über "Stumm", damit Windows keine 0 als Lautstärke behält. */
     fun toggleMute() {
-        val mp = mediaPlayer ?: return
+        val mp = player ?: return
         if (volume > 0) {
             volumeBeforeMute = volume
             volume = 0
@@ -345,7 +425,7 @@ class PlayerController(private val scope: CoroutineScope) {
 
     /** Lautstärke direkt setzen (Regler im Player). */
     fun setVolumeLevel(level: Int) {
-        val mp = mediaPlayer ?: return
+        val mp = player ?: return
         volume = level.coerceIn(0, 150)
         pushVolume(mp, volume)
     }
@@ -377,23 +457,33 @@ class PlayerController(private val scope: CoroutineScope) {
             titleDescription = ""
         }
         scope.launch {
-            val detail = catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
-            if (animeSlug != slug) return@launch
-            if (needSeasons) {
-                seasons = detail.seasons
-                titleDescription = detail.description
+            var loaded: AnimeDetail? = null
+            // Ein kurzer Aussetzer soll nicht den ganzen Titel über Folgenliste und "Nächste Folge" kosten
+            for (waitMs in TitlePreview.START_RETRY_DELAYS_MS) {
+                delay(waitMs)
+                if (animeSlug != slug) return@launch
+                val detail = loaded ?: catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: continue
+                loaded = detail
+                if (animeSlug != slug) return@launch
+                if (needSeasons) {
+                    seasons = detail.seasons
+                    titleDescription = detail.description
+                }
+                val episode = currentEpisode ?: return@launch
+                if (!needsSeasonEpisodes()) return@launch
+                val episodes = if (detail.episodes.any { it.path == episode.path }) {
+                    detail.episodes
+                } else {
+                    val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
+                    catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrNull() ?: continue
+                }
+                if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
+                    seasonEpisodes = episodes
+                }
+                return@launch
             }
-            val episode = currentEpisode ?: return@launch
-            if (!needsSeasonEpisodes()) return@launch
-            val episodes = if (detail.episodes.any { it.path == episode.path }) {
-                detail.episodes
-            } else {
-                val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
-                catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
-            }
-            if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
-                seasonEpisodes = episodes
-            }
+            // Mit der nächsten Folge erneut versuchen
+            if (loaded == null && needSeasons && seasonsLoadedFor == slug) seasonsLoadedFor = ""
         }
     }
 
@@ -408,10 +498,7 @@ class PlayerController(private val scope: CoroutineScope) {
         get() = currentEpisode?.seasonLabel?.let { label -> seasons.firstOrNull { it.label == label } }
 
     /** Nächste reguläre Staffel nach der laufenden (ohne "Filme"). */
-    fun findNextSeason(): SeasonLink? {
-        val current = currentSeason ?: return null
-        return seasons.drop(seasons.indexOf(current) + 1).firstOrNull { !it.isMovies }
-    }
+    fun findNextSeason(): SeasonLink? = currentEpisode?.let { seasons.nextAfter(it.seasonLabel) }
 
     /**
      * Erste Folge der nächsten Staffel, sobald die letzte Folge der laufenden fast zu Ende ist: Dann zeigt
@@ -451,9 +538,18 @@ class PlayerController(private val scope: CoroutineScope) {
     /** Erste Folge der nächsten Staffel spielen. */
     fun playNextSeason() {
         val next = findNextSeason() ?: return
-        scope.launch {
+        val slug = animeSlug
+        val episodePath = currentEpisode?.path
+        // Als resolveJob: Wird inzwischen etwas anderes gestartet, bricht das hier ab
+        cancelPendingStart()
+        isResolving = true
+        statusMessage = "Lade nächste Staffel …"
+        resolveJob = scope.launch {
             val episodes = episodesOfNextSeason(next)
-            episodes.firstOrNull()?.let { playEpisodeOf(it, episodes) }
+            if (animeSlug != slug || currentEpisode?.path != episodePath) return@launch
+            val first = episodes.firstOrNull()
+            // playEpisodeOf ersetzt diesen Job; danach darf hier nichts mehr kommen
+            if (first != null) playEpisodeOf(first, episodes) else switchFailed("Die nächste Staffel lässt sich gerade nicht laden.")
         }
     }
 
@@ -468,7 +564,7 @@ class PlayerController(private val scope: CoroutineScope) {
     }
 
     /** Standbild des aktuellen Videobilds (für die Pausen-Ansicht); null, wenn keins verfügbar. */
-    fun snapshot(): java.awt.image.BufferedImage? = runCatching { mediaPlayer?.snapshots()?.get() }.getOrNull()
+    fun snapshot(): java.awt.image.BufferedImage? = onNative(null) { it.snapshots().get() }
 
     fun findNextEpisode(): EpisodeItem? {
         val current = currentEpisode ?: return null
@@ -505,9 +601,12 @@ class PlayerController(private val scope: CoroutineScope) {
 
     fun release() {
         persistCurrentProgress()
-        resolveJob?.cancel()
-        startWatchdog?.cancel()
+        cancelPendingStart()
+        volumeJob?.cancel()
         PcCastManager.resetPlaybackStatus()
+        // Wartet auf einen Aufruf, der gerade noch läuft (Lautstärke, Standbild)
+        synchronized(nativeLock) { released = true }
+        streamEpoch++
         mediaPlayer?.let { mp ->
             runCatching {
                 mp.events().removeMediaPlayerEventListener(events)
@@ -520,24 +619,27 @@ class PlayerController(private val scope: CoroutineScope) {
     // ------------------- Hoster & Wiedergabe -------------------
 
     fun loadEpisodeAndPlay(episode: EpisodeItem) {
-        resolveJob?.cancel()
-        startWatchdog?.cancel()
-        isStarting = false
+        cancelPendingStart()
         persistCurrentProgress()
         isLiveStream = false
         directStreamUrl = null
+        stopCurrentStream()
         currentPositionMs = 0L
         durationMs = 0L
-        mediaPlayer?.controls()?.stop()
 
         currentEpisode = episode
         failedHosterPaths.clear()
+        // Gehören zur vorigen Folge; ein Sprachwechsel während des Ladens startete sonst deren Stream
+        activeHoster = null
+        availableHosters = emptyList()
         isResolving = true
         errorMessage = null
+        notice = null
         statusMessage = "Lade Folge ${episode.number} …"
+        loadSeasonsIfNeeded()
 
         resolveJob = scope.launch {
-            val hosters = catchingUnlessCancelled {
+            val loaded = catchingUnlessCancelled {
                 withContext(Dispatchers.IO) {
                     when {
                         // Nur das eindeutige Präfix: AniWorld-Pfade (/anime/stream/...) enthalten ebenfalls "/stream/"
@@ -550,12 +652,12 @@ class PlayerController(private val scope: CoroutineScope) {
                         else -> AniWorldScraper.fetchEpisodeHosters(episode.path)
                     }
                 }
-            }.getOrDefault(emptyList())
-            ensureActive()
+            }
+            val hosters = loaded.getOrDefault(emptyList())
 
             if (hosters.isEmpty()) {
                 isResolving = false
-                errorMessage = "Keine Streams für diese Episode gefunden."
+                errorMessage = loaded.exceptionOrNull()?.let { loadErrorMessage(it) } ?: "Keine Streams für diese Episode gefunden."
                 return@launch
             }
 
@@ -573,30 +675,6 @@ class PlayerController(private val scope: CoroutineScope) {
         }
     }
 
-    /** Hoster per Hand gewählt (Leiste unten im Player). */
-    fun selectHoster(hoster: HosterLink) {
-        val ep = currentEpisode ?: return
-        persistCurrentProgress()
-        resolveJob?.cancel()
-        selectedLangKey = hoster.langKey
-        isResolving = true
-        errorMessage = null
-        statusMessage = "Starte …"
-        resolveJob = scope.launch {
-            catchingUnlessCancelled { StreamResolver.resolveHoster(hoster) }
-                .onSuccess { resolved ->
-                    activeHoster = hoster
-                    isResolving = false
-                    startPlayback(ep, resolved)
-                }
-                .onFailure { err ->
-                    markFailed(hoster)
-                    isResolving = false
-                    errorMessage = "Wiedergabe fehlgeschlagen. Bitte erneut versuchen."
-                }
-        }
-    }
-
     /**
      * Probiert die Hoster der Reihe nach durch und startet den ersten, der sich auflösen lässt.
      * Nicht auflösbare Hoster werden gemerkt, damit ein späterer Fallback sie überspringt.
@@ -610,7 +688,6 @@ class PlayerController(private val scope: CoroutineScope) {
             currentCoroutineContext().ensureActive()
             if (resolved != null) {
                 activeHoster = candidate
-                selectedLangKey = candidate.langKey
                 isResolving = false
                 startPlayback(episode, resolved)
                 return true
@@ -629,7 +706,14 @@ class PlayerController(private val scope: CoroutineScope) {
         }
         val remaining = availableHosters
             .filter { it.redirectPath !in failedHosterPaths }
-            .sortedWith(compareBy<HosterLink> { if (it.langKey == selectedLangKey) 0 else 1 })
+            .sortedBy {
+                when (it.langKey) {
+                    selectedLangKey -> 0
+                    // Sonst bei der Sprache bleiben, die gerade läuft
+                    activeHoster?.langKey -> 1
+                    else -> 2
+                }
+            }
         if (remaining.isEmpty()) {
             isResolving = false
             errorMessage = "Wiedergabefehler ($reason)"
@@ -637,9 +721,9 @@ class PlayerController(private val scope: CoroutineScope) {
         }
 
         persistCurrentProgress()
+        cancelPendingStart()
         isResolving = true
         errorMessage = null
-        resolveJob?.cancel()
         resolveJob = scope.launch {
             if (!playFirstWorkingHoster(ep, remaining)) {
                 isResolving = false
@@ -649,28 +733,34 @@ class PlayerController(private val scope: CoroutineScope) {
     }
 
     private suspend fun startPlayback(episode: EpisodeItem, stream: ResolvedStream) {
-        val mp = mediaPlayer ?: return
         AppLog.i(TAG, "Starte VLC url=${LiveTvRepository.maskCredentials(stream.streamUrl)}, headers=${stream.headers}")
+        isStarting = true
+        statusMessage = "Starte …"
+
+        // Das Bild muss im Fenster hängen, sonst öffnet VLC ein eigenes Fenster
+        withTimeoutOrNull(3_000L) { while (!videoCanvas.isDisplayable) delay(30L) }
+        val mp = player ?: return
+
+        val options = buildList {
+            add(":http-user-agent=${stream.headers["User-Agent"] ?: HttpClient.USER_AGENT}")
+            stream.headers["Referer"]?.let { add(":http-referrer=$it") }
+        }
+        // Beendet auch den bisherigen Stream; was der bis hierher gemeldet hat, gilt ab jetzt nicht mehr
+        val prepared = mp.media().prepare(stream.streamUrl, *options.toTypedArray())
+        streamEpoch++
+        hasPicture = false
+        isStarting = true
         pendingSeekMs = when {
             isLiveStream -> 0L
             currentPositionMs > 5_000L -> currentPositionMs
             else -> LocalStorage.getSavedPositionForEpisode(episode.path)
         }
         durationMs = 0L
-        isStarting = true
-        statusMessage = "Starte …"
-
-        // Das Bild muss im Fenster hängen, sonst öffnet VLC ein eigenes Fenster
-        withTimeoutOrNull(3_000L) { while (!videoCanvas.isDisplayable) delay(30L) }
-
-        val options = buildList {
-            add(":http-user-agent=${stream.headers["User-Agent"] ?: HttpClient.USER_AGENT}")
-            stream.headers["Referer"]?.let { add(":http-referrer=$it") }
-        }
-        if (!mp.media().play(stream.streamUrl, *options.toTypedArray())) {
+        if (!prepared) {
             onPlaybackError("Stream konnte nicht geladen werden")
             return
         }
+        mp.controls().play()
         mp.audio().setVolume(volume)
 
         // Ist der Server hinter der Adresse nicht erreichbar, hängt VLC lange beim Öffnen:
@@ -688,6 +778,7 @@ class PlayerController(private val scope: CoroutineScope) {
     }
 
     private fun onFirstPicture() {
+        hasPicture = true
         if (!isStarting) return
         liveRunningSince = System.currentTimeMillis()
         isStarting = false
@@ -710,7 +801,7 @@ class PlayerController(private val scope: CoroutineScope) {
         if (target <= 0L) return
         pendingSeekMs = 0L
         // Nicht direkt aus dem VLC-Ereignis heraus in VLC zurückrufen (vlcj-Regel)
-        mediaPlayer?.let { mp -> mp.submit { mp.controls().setTime(target) } }
+        player?.let { mp -> mp.submit { onNative(Unit) { it.controls().setTime(target) } } }
     }
 
     private fun onFinished() {
@@ -738,6 +829,10 @@ class PlayerController(private val scope: CoroutineScope) {
     }
 
     private fun onPlaybackError(reason: String) {
+        // Meldet derselbe Stream gleich noch etwas ("beendet" nach "Fehler"), zählt das nicht als zweiter Fehler
+        streamEpoch++
+        hasPicture = false
+        isPlaying = false
         isStarting = false
         when {
             isLiveStream -> handleLiveError(reason)
@@ -757,7 +852,7 @@ class PlayerController(private val scope: CoroutineScope) {
         val ep = currentEpisode ?: return
         errorMessage = null
         isResolving = false
-        resolveJob?.cancel()
+        cancelPendingStart()
         resolveJob = scope.launch {
             startPlayback(
                 ep,
@@ -773,7 +868,6 @@ class PlayerController(private val scope: CoroutineScope) {
     }
 
     fun reconnectLive() {
-        resolveJob?.cancel()
         liveRetryCount = 0
         playLive()
     }
@@ -813,7 +907,12 @@ class PlayerController(private val scope: CoroutineScope) {
      */
     private fun leaveCurrentTitle(newSlug: String) {
         // "Weiterschauen" kennt pro Serie nur eine Stelle – bei derselben Serie gilt die gerade vom Handy geschickte
-        if (newSlug.isBlank() || newSlug != animeSlug) persistCurrentProgress()
+        if (newSlug.isBlank() || newSlug != animeSlug) {
+            persistCurrentProgress()
+            // Gehört zum alten Titel; bei HD-Filme heißt die Staffel in jeder Serie gleich ("2") und passte sonst auch hier
+            upcomingSeason = null
+            upcomingEpisodes = emptyList()
+        }
         currentEpisode = null
     }
 
@@ -845,8 +944,11 @@ class PlayerController(private val scope: CoroutineScope) {
         )
     }
 
-    /** VLC meldet Ereignisse auf eigenen Threads; Zustand nur im UI-Thread ändern. */
-    private fun onUi(block: () -> Unit) = SwingUtilities.invokeLater(block)
+    /** VLC meldet Ereignisse auf eigenen Threads; Zustand nur im UI-Thread ändern und nur für den jetzigen Stream. */
+    private fun onUi(block: () -> Unit) {
+        val epoch = streamEpoch
+        SwingUtilities.invokeLater { if (epoch == streamEpoch) block() }
+    }
 
     companion object {
         private const val TAG = "PcPlayer"
@@ -856,6 +958,7 @@ class PlayerController(private val scope: CoroutineScope) {
         private const val MAX_LIVE_RETRIES = 3
         private const val LIVE_STABLE_MS = 45_000L
         private const val START_TIMEOUT_MS = 15_000L
+        private const val NOTICE_MS = 6_000L
         private const val RECENT_FAILURE_MS = 30 * 60 * 1000L
 
         /** Über Player-Neustarts hinweg: welche Hoster gerade nicht gingen (Adresse -> Zeitpunkt). */

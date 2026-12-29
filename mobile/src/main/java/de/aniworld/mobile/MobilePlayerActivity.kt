@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -76,6 +77,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -126,6 +128,7 @@ import de.aniworld.tv.data.model.LiveTvNode
 import de.aniworld.tv.data.model.ResolvedStream
 import de.aniworld.tv.data.model.SeasonLink
 import de.aniworld.tv.data.model.WatchProgressEntry
+import de.aniworld.tv.data.model.nextAfter
 import de.aniworld.tv.data.remote.AniWorldScraper
 import de.aniworld.tv.data.remote.FilmpalastScraper
 import de.aniworld.tv.data.remote.HdFilmeScraper
@@ -135,7 +138,9 @@ import de.aniworld.tv.data.remote.LiveTvRepository
 import de.aniworld.tv.data.remote.LiveTvTree
 import de.aniworld.tv.data.remote.SerienStreamScraper
 import de.aniworld.tv.data.remote.StreamResolver
+import de.aniworld.tv.data.remote.TitlePreview
 import de.aniworld.tv.data.remote.catchingUnlessCancelled
+import de.aniworld.tv.data.remote.loadErrorMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -164,6 +169,10 @@ class MobilePlayerActivity : ComponentActivity() {
     private var animeSlug: String = ""
     private var animeTitle by mutableStateOf("")
     private var coverUrl: String = ""
+    /**
+     * Gewünschte Sprache; ändert sich nur, wenn jemand sie auswählt. Gibt es die Folge darin nicht, läuft eine andere
+     * ([activeHoster]) – die nächste Folge versucht es trotzdem wieder mit der gewünschten.
+     */
     private var selectedLangKey by mutableIntStateOf(LanguageOption.GER_DUB.langKey)
     private var currentEpisode by mutableStateOf<EpisodeItem?>(null)
     private var seasonEpisodes by mutableStateOf<List<EpisodeItem>>(emptyList())
@@ -847,6 +856,36 @@ class MobilePlayerActivity : ComponentActivity() {
         var episodes by remember { mutableStateOf(seasonEpisodes) }
         var choosingSeason by remember { mutableStateOf(false) }
         var loading by remember { mutableStateOf(false) }
+        var loadFailed by remember { mutableStateOf(false) }
+        var loadJob by remember { mutableStateOf<Job?>(null) }
+        val scope = rememberCoroutineScope()
+
+        // Aus "Weiterschauen" kommen Staffeln und Folgen erst dazu, wenn die Leiste schon offen sein kann
+        LaunchedEffect(seasonEpisodes, currentSeason) {
+            if (!loading && (viewSeason == null || viewSeason == currentSeason)) {
+                viewSeason = currentSeason
+                episodes = seasonEpisodes
+            }
+        }
+
+        fun showSeason(season: SeasonLink) {
+            // Die vorher gewählte Staffel darf nicht später noch über diese geschrieben werden
+            loadJob?.cancel()
+            loading = false
+            loadFailed = false
+            choosingSeason = false
+            viewSeason = season
+            if (season == currentSeason) {
+                episodes = seasonEpisodes
+                return
+            }
+            loading = true
+            loadJob = scope.launch {
+                episodes = catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
+                loadFailed = episodes.isEmpty()
+                loading = false
+            }
+        }
 
         fun seasonLabel(season: SeasonLink?): String = when {
             season == null -> "Folgen"
@@ -858,19 +897,7 @@ class MobilePlayerActivity : ComponentActivity() {
             PanelHeader(animeTitle)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 items(seasons, key = { it.path }) { season ->
-                    PanelRow(selected = season == viewSeason, onClick = {
-                        choosingSeason = false
-                        viewSeason = season
-                        if (season == currentSeason) {
-                            episodes = seasonEpisodes
-                        } else {
-                            loading = true
-                            lifecycleScope.launch {
-                                episodes = catchingUnlessCancelled { fetchSeasonEpisodes(season) }.getOrDefault(emptyList())
-                                loading = false
-                            }
-                        }
-                    }) {
+                    PanelRow(selected = season == viewSeason, onClick = { showSeason(season) }) {
                         Text(
                             text = seasonLabel(season),
                             color = TextPrimary,
@@ -894,6 +921,18 @@ class MobilePlayerActivity : ComponentActivity() {
         if (loading) {
             Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AccentCyan)
+            }
+            return
+        }
+        if (loadFailed) {
+            Text(
+                text = "Diese Staffel lässt sich gerade nicht laden.",
+                color = TextSecondary,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+            )
+            PanelRow(selected = false, onClick = { viewSeason?.let { showSeason(it) } }) {
+                Text(text = "Erneut versuchen", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
             return
         }
@@ -1246,7 +1285,7 @@ class MobilePlayerActivity : ComponentActivity() {
         loadSeasonsIfNeeded()
 
         resolveJob = lifecycleScope.launch {
-            val hosters = catchingUnlessCancelled {
+            val loaded = catchingUnlessCancelled {
                 when {
                     // Nur das eindeutige Präfix: AniWorld-Pfade (/anime/stream/...) enthalten ebenfalls "/stream/"
                     FilmpalastScraper.isFilmpalastEpisodePath(episode.path) -> {
@@ -1265,12 +1304,12 @@ class MobilePlayerActivity : ComponentActivity() {
                         AniWorldScraper.fetchEpisodeHosters(episode.path)
                     }
                 }
-            }.getOrDefault(emptyList())
-            ensureActive()
+            }
+            val hosters = loaded.getOrDefault(emptyList())
 
             if (hosters.isEmpty()) {
                 isResolving = false
-                errorMessage = "Keine Streams für diese Folge gefunden."
+                errorMessage = loaded.exceptionOrNull()?.let { loadErrorMessage(it) } ?: "Keine Streams für diese Folge gefunden."
                 return@launch
             }
 
@@ -1297,7 +1336,6 @@ class MobilePlayerActivity : ComponentActivity() {
             currentCoroutineContext().ensureActive()
             if (resolved != null) {
                 activeHoster = candidate
-                selectedLangKey = candidate.langKey
                 isResolving = false
                 startExoPlayer(resolved)
                 return true
@@ -1317,7 +1355,14 @@ class MobilePlayerActivity : ComponentActivity() {
         // Alle übrigen Hoster nacheinander probieren, statt nach einem stehen zu bleiben
         val remaining = availableHosters
             .filter { it.redirectPath !in failedHosterPaths }
-            .sortedWith(compareBy<HosterLink> { if (it.langKey == selectedLangKey) 0 else 1 })
+            .sortedBy {
+                when (it.langKey) {
+                    selectedLangKey -> 0
+                    // Sonst bei der Sprache bleiben, die gerade läuft
+                    activeHoster?.langKey -> 1
+                    else -> 2
+                }
+            }
         if (remaining.isEmpty()) {
             isResolving = false
             errorMessage = "Wiedergabefehler (${error.errorCodeName})."
@@ -1343,23 +1388,47 @@ class MobilePlayerActivity : ComponentActivity() {
      */
     private fun selectLanguage(language: LanguageOption) {
         LocalStorage.preferredLanguage = language
-        if (activeHoster?.language == language) return
+        selectedLangKey = language.langKey
+        if (activeHoster?.language == language) {
+            // Zurück zur laufenden Sprache, während noch nach einer anderen gesucht wird
+            if (isResolving && isStreamUsable) {
+                resolveJob?.cancel()
+                isResolving = false
+            }
+            return
+        }
         val candidates = availableHosters.filter { it.language == language }
         if (candidates.isEmpty()) return
         persistCurrentProgress()
         currentPositionMs = exoPlayer?.currentPosition ?: currentPositionMs
         resolveJob?.cancel()
-        selectedLangKey = language.langKey
         failedHosterPaths.removeAll(candidates.map { it.redirectPath }.toSet())
         isResolving = true
         errorMessage = null
         statusMessage = "Starte …"
         resolveJob = lifecycleScope.launch {
             if (!playFirstWorkingHoster(candidates)) {
-                isResolving = false
-                errorMessage = "In dieser Sprache lässt sich die Folge gerade nicht abspielen."
+                switchFailed("In dieser Sprache lässt sich die Folge gerade nicht abspielen.")
             }
         }
+    }
+
+    /** Ist noch ein Stream da, der weiterlaufen kann? */
+    private val isStreamUsable: Boolean
+        get() = exoPlayer?.let { it.playerError == null && it.playbackState != Player.STATE_IDLE } == true
+
+    /**
+     * Umschalten (Sprache, nächste Staffel) hat nicht geklappt: Der bisherige Stream läuft weiter, dazu nur ein kurzer
+     * Hinweis. Die Fehlerkarte läge sonst über dem Bild, während der Ton weiterläuft.
+     */
+    private fun switchFailed(message: String) {
+        isResolving = false
+        if (!isStreamUsable) {
+            errorMessage = message
+            return
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (exoPlayer?.playbackState == Player.STATE_ENDED) stopAtEnd()
     }
 
     // ------------------- Staffeln und nächste Folge -------------------
@@ -1378,23 +1447,33 @@ class MobilePlayerActivity : ComponentActivity() {
             titleDescription = ""
         }
         lifecycleScope.launch {
-            val detail = catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: return@launch
-            if (animeSlug != slug) return@launch
-            if (needSeasons) {
-                seasons = detail.seasons
-                titleDescription = detail.description
+            var loaded: AnimeDetail? = null
+            // Ein kurzer Aussetzer soll nicht den ganzen Titel über Folgenliste und "Nächste Folge" kosten
+            for (waitMs in TitlePreview.START_RETRY_DELAYS_MS) {
+                delay(waitMs)
+                if (animeSlug != slug) return@launch
+                val detail = loaded ?: catchingUnlessCancelled { fetchDetailFor(slug, null) }.getOrNull() ?: continue
+                loaded = detail
+                if (animeSlug != slug) return@launch
+                if (needSeasons) {
+                    seasons = detail.seasons
+                    titleDescription = detail.description
+                }
+                val episode = currentEpisode ?: return@launch
+                if (!needsSeasonEpisodes()) return@launch
+                val episodes = if (detail.episodes.any { it.path == episode.path }) {
+                    detail.episodes
+                } else {
+                    val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
+                    catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrNull() ?: continue
+                }
+                if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
+                    seasonEpisodes = episodes
+                }
+                return@launch
             }
-            val episode = currentEpisode ?: return@launch
-            if (!needsSeasonEpisodes()) return@launch
-            val episodes = if (detail.episodes.any { it.path == episode.path }) {
-                detail.episodes
-            } else {
-                val season = detail.seasons.firstOrNull { it.label == episode.seasonLabel } ?: return@launch
-                catchingUnlessCancelled { fetchDetailFor(slug, season.path).episodes }.getOrDefault(emptyList())
-            }
-            if (animeSlug == slug && currentEpisode?.path == episode.path && episodes.any { it.path == episode.path }) {
-                seasonEpisodes = episodes
-            }
+            // Mit der nächsten Folge erneut versuchen
+            if (loaded == null && needSeasons && seasonsLoadedFor == slug) seasonsLoadedFor = ""
         }
     }
 
@@ -1413,10 +1492,7 @@ class MobilePlayerActivity : ComponentActivity() {
     }
 
     /** Nächste reguläre Staffel nach der laufenden (ohne "Filme"). */
-    private fun findNextSeason(): SeasonLink? {
-        val current = currentSeason ?: return null
-        return seasons.drop(seasons.indexOf(current) + 1).firstOrNull { !it.isMovies }
-    }
+    private fun findNextSeason(): SeasonLink? = currentEpisode?.let { seasons.nextAfter(it.seasonLabel) }
 
     /**
      * Erste Folge der nächsten Staffel, sobald die letzte Folge der laufenden fast zu Ende ist: Dann zeigt
@@ -1466,9 +1542,18 @@ class MobilePlayerActivity : ComponentActivity() {
 
     private fun playNextSeason() {
         val next = findNextSeason() ?: return
-        lifecycleScope.launch {
+        val slug = animeSlug
+        val episodePath = currentEpisode?.path
+        // Als resolveJob: Wird inzwischen etwas anderes gestartet, bricht das hier ab
+        resolveJob?.cancel()
+        isResolving = true
+        statusMessage = "Lade nächste Staffel …"
+        resolveJob = lifecycleScope.launch {
             val episodes = episodesOfNextSeason(next)
-            episodes.firstOrNull()?.let { playEpisodeOf(it, episodes) }
+            if (animeSlug != slug || currentEpisode?.path != episodePath) return@launch
+            val first = episodes.firstOrNull()
+            // playEpisodeOf ersetzt diesen Job; danach darf hier nichts mehr kommen
+            if (first != null) playEpisodeOf(first, episodes) else switchFailed("Die nächste Staffel lässt sich gerade nicht laden.")
         }
     }
 
